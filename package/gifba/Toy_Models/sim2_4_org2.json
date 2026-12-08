@@ -28,7 +28,7 @@
 "metabolites":{
 "B[e]":-1
 },
-"lower_bound":-10,
+"lower_bound":-1000,
 "upper_bound":1000,
 "gene_reaction_rule":""
 },
@@ -60,7 +60,7 @@
 "name":"",
 "metabolites":{
 "B[c]":-1,
-"biomass[c]":2
+"biomass[c]":1
 },
 "lower_bound":0,
 "upper_bound":1000,
