@@ -36,6 +36,10 @@ class gifbaObject:
         oc_method (str): Overconsumption-correction algorithm, `"optim"` for a scipy-based 
             LP-optimization approach or `"newton"` for a Newton-Raphson approach. Defaults 
             to `"optim"`.
+        oc_allow_under (bool): If True (default), overconsumption correction only scales
+            uptake down, and any consumption ratio at or below 1 is accepted. If False, a
+            metabolite left underconsumed after a correction is pushed back up until its
+            consumption ratio is exactly 1 (the original behaviour).
         community_id (str | None): Optional label for the community, used by
             `utils.prepare_compartmentalized_model*`.
         debug (bool): Verbose per-iteration/per-rerun debug printing - primarily included 
@@ -88,6 +92,7 @@ class gifbaObject:
         self.threshold = kwargs.get("threshold", 1e-12)
         self.oc_rounding = kwargs.get("oc_rounding", ROUND)
         self.oc_method = kwargs.get("oc_method", "optim")
+        self.oc_allow_under: bool = kwargs.get("oc_allow_under", True)
 
         # optional user parameters
         self.community_id = kwargs.get("community_id", None)
@@ -611,7 +616,8 @@ class gifbaObject:
         If over-consumption is detected, call the appropriate method (either `self._optim_method_x` or 
             `self._newton_method_x`) to adjust the environmental fluxes. Either method will determine a
             scaling factor (identical for each model) to apply to the environmental fluxes for the next 
-            run, to ensure metabolite consumption matches availability.
+            run, so metabolite consumption does not exceed availability (or, with
+            `oc_allow_under=False`, matches it exactly).
         Re-run the flux function with the adjusted environmental fluxes.
 
         Args:
@@ -630,6 +636,8 @@ class gifbaObject:
                 consumption. Must be either "optim" (optimization method) or "newton" (Newton-Raphson 
                 method).
             self.oc_rounding (int): The number of decimal places to round the over-consumption values to.
+            self.oc_allow_under (bool): If True, re-runs are triggered only by ratios above 1. If
+                False, a ratio below 1 after a correction also triggers a re-run to push it to 1.
             self._is_rerun (bool): A flag indicating whether this is a re-run of the flux function due 
                 to previous over-consumption. 
             self._rerun_count (int): A counter for the number of times the flux function has been re-run 
@@ -685,7 +693,10 @@ class gifbaObject:
             self._ex_over_dict = {ex: {"x_history": [], "oc_history": [], "iteration_history": [], "rerun_history": []} for ex in self.env_fluxes.columns}
         
         # re-run flux if overconsumed, adjusting only the over-consumed reactions
-        if overconsumption_ratio.max().round(self.oc_rounding) > 1 or (self._rerun_count !=0 and overconsumption_ratio.max().round(self.oc_rounding) <1): # rounding avoids numerical issues with X being set to inf or nan
+        # rounding avoids numerical issues with X being set to inf or nan
+        max_ratio = overconsumption_ratio.max().round(self.oc_rounding)
+        push_up = not self.oc_allow_under and self._rerun_count != 0 and max_ratio < 1
+        if max_ratio > 1 or push_up:
             if self.oc_method == "optim":
                 self._optim_method_x(iteration, overconsumption_ratio, org_exchange_fluxes, env_current)
             if self.oc_method == "newton":
@@ -699,7 +710,8 @@ class gifbaObject:
     def _optim_method_x(self, iteration, overconsumption_ratio, org_exchange_fluxes, env_current):
         """
         Finds a universal cap X for each metabolite to balance community consumption with available 
-        media. Handles both over-consumption (pull down) and under-consumption (push up).
+        media. Handles over-consumption (pull down) and, when `oc_allow_under` is False,
+        under-consumption after a correction (push up).
 
         Args:
             iteration (int): The current iteration number for the simulation. Used to index into the 
@@ -774,7 +786,8 @@ class gifbaObject:
     def _newton_method_x(self, iteration, overconsumption_ratio, org_exchange_fluxes, env_current):
         """
         Finds a universal cap X for each metabolite to balance community consumption with available 
-        media. Handles both over-consumption (pull down) and under-consumption (push up). Uses a 
+        media. Handles over-consumption (pull down) and, when `oc_allow_under` is False,
+        under-consumption after a correction (push up). Uses a 
         deg 1 Newton method to infer the next best X based on the previous two runs of the flux function.
 
         Args:
@@ -813,7 +826,8 @@ class gifbaObject:
                 self._ex_over_dict[self.env_fluxes.columns[ex_over]]["iteration_history"] = []
                 self._rerun_count = 0
 
-        if overconsumption_ratio.max() > 1 or (self._rerun_count !=0 and overconsumption_ratio.max() <1):
+        push_up = not self.oc_allow_under and self._rerun_count != 0 and overconsumption_ratio.max() < 1
+        if overconsumption_ratio.max() > 1 or push_up:
             ex_over = np.argmax(overconsumption_ratio) # index of flux causing over-consumed
             if self._is_rerun and ex_over != self._ex_over:
                 self._ex_over_dict[self.env_fluxes.columns[ex_over]] = {}

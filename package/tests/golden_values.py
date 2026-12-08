@@ -14,6 +14,13 @@ is the behavior the case is built to show: organism 2 only eats C, and under
 greedy pFBA organism 1 gains nothing by converting B to C, so it never
 secretes any.
 
+``2_4_costly_crossfeed`` and ``2_5_costly_crossfeed`` land on the same fixed point
+for the same reason. Organism 1 can turn A into B, but only at the cost of its own
+biomass, so greedy pFBA never does it and organism 2, which only eats B, never
+grows. The two cases differ only in organism 2's yield on B (1 vs 2 biomass per
+B), which matters to community-level methods: see the cFBA tests in
+``test_utils.py``.
+
 One row pins behavior that is arguably wrong, and will need re-measuring if
 the underlying loader bug is fixed:
 
@@ -24,7 +31,7 @@ the underlying loader bug is fixed:
   mass-generating loop in the models rather than by the intended medium.
 """
 
-# n_iterations used for every golden run; all ten cases converge well inside this.
+# n_iterations used for every golden run; all twelve cases converge well inside this.
 GOLDEN_ITERS = 25
 
 # case -> (iter_converged, periodicity, simulation_count, [objective per model])
@@ -35,6 +42,8 @@ GOLDEN_RUNS = {
     "2_1_crossfeed":             (3, 1, 8, [20.0, 10.0]),
     "2_2_layered":               (5, 1, 11, [20.0, 20.0]),
     "2_3_superfluous_crossfeed": (2, 1, 3, [10.0, 0.0]),
+    "2_4_costly_crossfeed":      (2, 1, 3, [10.0, 0.0]),
+    "2_5_costly_crossfeed":      (2, 1, 3, [10.0, 0.0]),
     "3_competition":             (2, 1, 12, [5.0, 5.0]),
     "4_1_crossfeed_competition": (3, 1, 16, [5.0, 10.0]),
     "4_2_coupling":              (3, 1, 13, [5.0, 5.0]),
@@ -54,6 +63,8 @@ GOLDEN_ENV = {
                                       "EX_D(e)": 10.0, "EX_Bio(e)": 40.0},
     "2_3_superfluous_crossfeed": {"EX_A(e)": 10.0, "EX_B(e)": 10.0, "EX_C(e)": 0.0,
                                   "EX_Bio(e)": 10.0},
+    "2_4_costly_crossfeed":      {"EX_A(e)": 10.0, "EX_B(e)": 0.0, "EX_Bio(e)": 10.0},
+    "2_5_costly_crossfeed":      {"EX_A(e)": 10.0, "EX_B(e)": 0.0, "EX_Bio(e)": 10.0},
     "3_competition":             {"EX_A(e)": 10.0, "EX_Bio(e)": 10.0},
     "4_1_crossfeed_competition": {"EX_A(e)": 10.0, "EX_B(e)": 5.0, "EX_Bio(e)": 15.0},
 

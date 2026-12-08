@@ -1,6 +1,6 @@
 """Shared fixtures for the gifba test suite.
 
-The whole suite is fast: all ten toy models converge in well under a second
+The whole suite is fast: all twelve toy models converge in well under a second
 each, so nothing here needs caching or a session scope beyond convenience.
 """
 

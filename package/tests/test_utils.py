@@ -106,6 +106,33 @@ def test_prepare_compartmentalized_model_more_than_nine_organisms(toy_models) ->
         met = comp_model.metabolites.get_by_id(f"A[e{idx + 1}]")
         assert ex.metabolites[met] == pytest.approx(-1 / abund[idx])
 
+
+@pytest.mark.parametrize(
+    ("case", "growth"),
+    [("2_4_costly_crossfeed", (10.0, 0.0)), ("2_5_costly_crossfeed", (0.0, 20.0))],
+)
+def test_cfba_crossfeeds_only_when_it_pays(toy_community, case: str, growth: tuple) -> None:
+    """cFBA hands all of A to B production once organism 2's yield on B is the better one.
+
+    giFBA never crossfeeds in either case (see golden_values.py). In 2_4 the two
+    routes tie, so only the community total is pinned there.
+    """
+    community = toy_community(case)
+    comp_model, obj = utils.prepare_compartmentalized_model(
+        community, obj_rxn_ids=["EX_Bio(e1)", "EX_Bio(e2)"]
+    )
+    # the shared e0 pool must hold only the medium, as in the toy-model notebooks
+    for ex in comp_model.exchanges:
+        ex.lower_bound, ex.upper_bound = 0, 1000
+    comp_model.reactions.get_by_id("EX_A(e0)").lower_bound = community.media["EX_A(e)"]
+
+    fluxes = comp_model.optimize().fluxes
+    assert fluxes[obj[0].id] + fluxes[obj[1].id] == pytest.approx(sum(growth))
+    if case == "2_5_costly_crossfeed":
+        assert (fluxes[obj[0].id], fluxes[obj[1].id]) == pytest.approx(growth)
+        assert fluxes["A_to_B(c1)"] > 0
+
+
 def test_prepare_compartmentalized_model_with_micom(toy_community) -> None:
     pytest.importorskip("micom")
     case = "2_3_superfluous_crossfeed"
@@ -133,6 +160,18 @@ def test_run_optcom_matches_known_growth(toy_community) -> None:
         # the nonconvex solve stops within Gurobi's default optimality gap
         assert summary["growth"].tolist() == pytest.approx(expected, abs=1e-4)
         assert summary["duality_gap"].abs().max() == pytest.approx(0.0, abs=1e-6)
+
+
+@pytest.mark.parametrize("case", ["2_4_costly_crossfeed", "2_5_costly_crossfeed"])
+def test_run_optcom_never_pays_for_costly_crossfeeding(toy_community, case: str) -> None:
+    """Organism 1's inner optimum never spends A on B, unlike cFBA in 2_5."""
+    pytest.importorskip("gurobipy")
+    optcom, summary = utils.run_optcom(toy_community(case))
+    assert summary["growth"].tolist() == pytest.approx([10.0, 0.0], abs=1e-4)
+
+    front = utils.optcom_pareto_front(optcom, n_points=5)
+    assert front["First_Org_Flux"].tolist() == pytest.approx([10.0] * 5, abs=1e-4)
+    assert front["Second_Org_Max_Flux"].tolist() == pytest.approx([0.0] * 5, abs=1e-4)
 
 
 def test_run_optcom_organisms_are_at_their_inner_optimum(toy_community) -> None:

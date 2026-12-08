@@ -6,6 +6,7 @@ computes today, so that refactoring the fixed-point solver in
 ``gifba_object.py`` cannot silently move a single flux.
 """
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -167,3 +168,43 @@ def test_exchange_bounds_stay_scalar(run_toy, case):
                 f"{type(rxn.lower_bound).__name__}, not float"
             )
             assert isinstance(rxn.upper_bound, float)
+
+
+@pytest.mark.parametrize("case", TOY_CASES)
+def test_consumption_never_exceeds_media(run_toy, case):
+    """With the default oc_allow_under=True, no iteration consumes more than its media.
+
+    Recomputes the overconsumption ratio from the stored frames the same way
+    _check_overconsumption does, for every iteration up to convergence.
+    """
+    community, _, _ = run_toy(case)
+    tol = 10.0 ** -community.oc_rounding
+    env_ids = community.env_fluxes.columns
+
+    for iteration in range(community.iter_converged + 1):
+        env = community.env_fluxes.loc[iteration].to_numpy()
+        org_total = (
+            community.org_fluxes.xs(iteration, level="Iteration")[env_ids]
+            .sum(axis=0)
+            .to_numpy()
+        )
+        present = np.abs(env) >= 1e-12
+        if not present.any():  # 4_4_dynamical passes through an empty medium
+            continue
+        ratio = -org_total[present] / env[present]
+        assert ratio.max() <= 1 + tol, (
+            f"iteration {iteration}: max consumption ratio {ratio.max():.12f}"
+        )
+
+
+@pytest.mark.parametrize("case", TOY_CASES)
+def test_push_up_mode_matches_golden(run_toy, case):
+    """oc_allow_under=False (push underconsumption back to 1) reproduces the golden runs."""
+    expected_iter, expected_period, expected_sims, expected_objectives = GOLDEN_RUNS[case]
+    community, env_final, org_final = run_toy(case, oc_allow_under=False)
+
+    assert community.iter_converged == expected_iter
+    assert community.periodicity == expected_period
+    assert community.simulation_count == expected_sims
+    assert objectives_of(community, org_final) == pytest.approx(expected_objectives, abs=TOL)
+    assert env_final.to_dict() == pytest.approx(GOLDEN_ENV[case], abs=TOL)
