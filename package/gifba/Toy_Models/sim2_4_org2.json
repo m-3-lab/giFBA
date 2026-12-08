@@ -60,7 +60,7 @@
 "name":"",
 "metabolites":{
 "B[c]":-1,
-"biomass[c]":1
+"biomass[c]":2
 },
 "lower_bound":0,
 "upper_bound":1000,
