@@ -38,4 +38,4 @@ cd Examples/2_real_models/4_dfba_benchmark && conda run -n M3 python process_res
 ## Dependencies
 - Prefer the standard library over new external dependencies.
 - Required: cobrapy, numpy, pandas, scipy. The core `run_gifba` path needs nothing else and runs on the GLPK solver that ships with cobrapy.
-- Optional extras: `gifba[gurobi]` (faster solver, needs a license) and `gifba[micom]` (only for the lazily imported `utils.prep_micom_cfba` and `utils.prepare_compartmentalized_model_with_micom`). Install them with `pip install -e "./package[test,gurobi,micom]"`.
+- Optional extras: `gifba[gurobi]` (faster solver, needs a license; also required for the lazily imported OptCom helpers `utils.prepare_optcom_model`, `utils.run_optcom` and `utils.optcom_pareto_front`) and `gifba[micom]` (only for the lazily imported `utils.prep_micom_cfba` and `utils.prepare_compartmentalized_model_with_micom`). Install them with `pip install -e "./package[test,gurobi,micom]"`.

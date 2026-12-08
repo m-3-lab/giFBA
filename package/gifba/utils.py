@@ -6,15 +6,19 @@ Most `check_*` functions are used internally by `gifbaObject.__init__` and
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from importlib.resources import files
 from typing import TYPE_CHECKING
 
 import cobra as cb
+from cobra.util.array import create_stoichiometric_matrix
 from cobra.util.solver import linear_reaction_coefficients
 import numpy as np
 import pandas as pd
 
 if TYPE_CHECKING:
+    import gurobipy as gp
+
     from gifba.gifba_object import gifbaObject
 
 
@@ -568,3 +572,283 @@ def prepare_compartmentalized_model_with_micom(
     comp_model.objective_direction = "max"
 
     return comp_model, list(objective)
+
+
+def _import_gurobipy():
+    """Import gurobipy, which OptCom needs for its bilinear strong-duality constraints."""
+    try:
+        import gurobipy
+    except ImportError as err:
+        raise ImportError(
+            "OptCom needs gurobipy. Install it with `pip install \"gifba[gurobi]\"`."
+        ) from err
+    return gurobipy
+
+
+@dataclass
+class OptComModel:
+    """Single-level OptCom problem built by `prepare_optcom_model`.
+
+    Attributes:
+        model (gurobipy.Model): The Gurobi model. Its objective is maximal community
+            growth unless a helper is part way through changing it.
+        growth (list[gurobipy.LinExpr]): Abundance-weighted growth of each organism.
+        uptake (list[dict[str, gurobipy.Var]]): Per organism, the uptake allowance the
+            outer problem gives each shared exchange.
+        primal_obj (list[gurobipy.LinExpr]): Each organism's inner objective.
+        dual_obj (list[gurobipy.QuadExpr]): Each organism's inner dual objective.
+        shared_ids (list[str]): Exchange IDs that make up the shared pool.
+    """
+
+    model: gp.Model
+    growth: list[gp.LinExpr]
+    uptake: list[dict[str, gp.Var]]
+    primal_obj: list[gp.LinExpr]
+    dual_obj: list[gp.QuadExpr]
+    shared_ids: list[str]
+
+
+def _add_optcom_inner_problem(
+    gm: gp.Model,
+    model: cb.Model,
+    k: int,
+    shared_ids: list[str],
+    flux_bound: float,
+    dual_bound: float,
+) -> tuple[dict[str, gp.Var], gp.LinExpr, gp.QuadExpr]:
+    """Add one organism's inner FBA as primal, dual and strong-duality constraints.
+
+    Shared exchanges get the lower bound `-u_jk`, where `u_jk` is an outer variable, so
+    the strong-duality constraint picks up the bilinear terms `u_jk * mu_lb_jk`.
+
+    Returns:
+        tuple[dict[str, gurobipy.Var], gurobipy.LinExpr, gurobipy.QuadExpr]: `(uptake,
+            primal_obj, dual_obj)`. Flux variables are named `v_{k}_{reaction id}` and
+            can be fetched with `gm.getVarByName` once the model is updated.
+    """
+    gp = _import_gurobipy()
+    S = create_stoichiometric_matrix(model)
+    rxns = model.reactions
+    n_mets, n_rxns = S.shape
+    c = np.array([rxn.objective_coefficient for rxn in rxns])
+
+    v = [gm.addVar(lb=rxn.lower_bound, ub=rxn.upper_bound, name=f"v_{k}_{rxn.id}") for rxn in rxns]
+    lam = [gm.addVar(lb=-dual_bound, ub=dual_bound, name=f"lam_{k}_{i}") for i in range(n_mets)]
+    mu_ub = [gm.addVar(lb=0, ub=dual_bound, name=f"muub_{k}_{j}") for j in range(n_rxns)]
+    mu_lb = [gm.addVar(lb=0, ub=dual_bound, name=f"mulb_{k}_{j}") for j in range(n_rxns)]
+
+    uptake = {}
+    for j, rxn in enumerate(rxns):
+        if rxn.id in shared_ids:
+            uptake[rxn.id] = gm.addVar(lb=0, ub=flux_bound, name=f"u_{k}_{rxn.id}")
+            gm.addConstr(v[j] >= -uptake[rxn.id], name=f"uptake_{k}_{rxn.id}")
+
+    for i in range(n_mets):
+        cols = np.nonzero(S[i])[0]
+        gm.addConstr(gp.quicksum(S[i, j] * v[j] for j in cols) == 0, name=f"mb_{k}_{i}")
+
+    # dual feasibility: S^T lam + mu_ub - mu_lb = c
+    for j in range(n_rxns):
+        rows = np.nonzero(S[:, j])[0]
+        gm.addConstr(
+            gp.quicksum(S[i, j] * lam[i] for i in rows) + mu_ub[j] - mu_lb[j] == c[j],
+            name=f"dual_{k}_{rxns[j].id}",
+        )
+
+    primal_obj = gp.quicksum(c[j] * v[j] for j in range(n_rxns) if c[j] != 0)
+    dual_obj = gp.QuadExpr()
+    for j, rxn in enumerate(rxns):
+        dual_obj += rxn.upper_bound * mu_ub[j]
+        if rxn.id in uptake:
+            # the lower bound is -u_jk, so -lb * mu_lb becomes u_jk * mu_lb
+            dual_obj += uptake[rxn.id] * mu_lb[j]
+        else:
+            dual_obj -= rxn.lower_bound * mu_lb[j]
+    gm.addQConstr(primal_obj == dual_obj, name=f"strong_duality_{k}")
+
+    return uptake, primal_obj, dual_obj
+
+
+def prepare_optcom_model(
+    community: gifbaObject,
+    private_exchanges: list[str] | None = None,
+    flux_bound: float = 1000.0,
+    dual_bound: float = 1000.0,
+) -> OptComModel:
+    """Build the single-level OptCom problem (Zomorrodi & Maranas, 2012) for a community.
+
+    Requires the `gurobi` extra. The outer problem maximizes community growth,
+    `sum_k a_k * c_k^T v_k`, by allocating uptake of each shared metabolite to the
+    organisms. Each organism's inner problem maximizes its own objective given that
+    allocation. The inner problems are replaced by primal feasibility, dual feasibility
+    and strong duality:
+
+    - `S_k v_k = 0`, `lb_k <= v_k <= ub_k`, `v_jk >= -u_jk` for shared exchanges `j`
+    - `S_k^T lambda_k + mu_ub_k - mu_lb_k = c_k`, `mu >= 0`
+    - `c_k^T v_k = ub_k^T mu_ub_k - sum_{i not shared} lb_ik mu_lb_ik + sum_j u_jk mu_lb_jk`
+
+    The last terms are bilinear, so Gurobi solves the problem with `NonConvex=2`. The
+    shared pool is balanced as `sum_k a_k v_jk >= media_j`, with `media_j = 0` for
+    metabolites outside the medium. Fluxes are per gram of each organism and growth is
+    reported abundance-weighted, the same units as `prepare_compartmentalized_model`.
+    The community's models are copied first and are left unchanged.
+
+    Args:
+        community (gifbaObject): Community providing the models, media and relative
+            abundances.
+        private_exchanges (list[str], optional): Exchange IDs kept out of the shared
+            pool. Defaults to sharing every exchange.
+        flux_bound (float): Bound on uptake allowances, also used as the uptake bound
+            on shared exchanges in place of each model's own.
+        dual_bound (float): Box bound on dual variables, which tightens the relaxation
+            of the bilinear terms.
+
+    Returns:
+        OptComModel: The model, set to maximize community growth, with handles to each
+            organism's growth, uptake allowances and inner objectives.
+
+    Raises:
+        ImportError: If gurobipy is not installed.
+    """
+    gp = _import_gurobipy()
+    models = [model.copy() for model in community.models]
+    abund = check_rel_abund(community.rel_abund, len(models)).flatten()
+    excluded = set(private_exchanges or [])
+    shared_ids = sorted({ex.id for model in models for ex in model.exchanges} - excluded)
+
+    # media are enforced on the shared pool, not per organism
+    for model in models:
+        for ex in model.exchanges:
+            if ex.id in shared_ids:
+                ex.lower_bound = -flux_bound
+
+    gm = gp.Model("optcom")
+    gm.Params.OutputFlag = 0
+    gm.Params.NonConvex = 2
+
+    uptake, primal_obj, dual_obj = [], [], []
+    for k, model in enumerate(models):
+        u_k, primal_k, dual_k = _add_optcom_inner_problem(gm, model, k, shared_ids, flux_bound, dual_bound)
+        uptake.append(u_k)
+        primal_obj.append(primal_k)
+        dual_obj.append(dual_k)
+    gm.update()
+
+    for ex_id in shared_ids:
+        terms = [
+            abund[k] * gm.getVarByName(f"v_{k}_{ex_id}")
+            for k, model in enumerate(models)
+            if ex_id in model.reactions
+        ]
+        gm.addConstr(gp.quicksum(terms) >= community.media.get(ex_id, 0.0), name=f"pool_{ex_id}")
+
+    growth = [abund[k] * primal_obj[k] for k in range(len(models))]
+    gm.setObjective(gp.quicksum(growth), gp.GRB.MAXIMIZE)
+    gm.update()
+
+    return OptComModel(gm, growth, uptake, primal_obj, dual_obj, shared_ids)
+
+
+def _solve_optcom(optcom: OptComModel, expr: gp.LinExpr, sense: int) -> float:
+    """Optimize `expr` on an OptCom model and return the objective value."""
+    gp = _import_gurobipy()
+    optcom.model.setObjective(expr, sense)
+    optcom.model.optimize()
+    if optcom.model.Status != gp.GRB.OPTIMAL:
+        raise RuntimeError(f"OptCom solve ended with Gurobi status {optcom.model.Status}.")
+    return optcom.model.ObjVal
+
+
+def run_optcom(community: gifbaObject, **kwargs: object) -> tuple[OptComModel, pd.DataFrame]:
+    """Solve OptCom for maximal community growth.
+
+    Requires the `gurobi` extra.
+
+    Args:
+        community (gifbaObject): Community to simulate.
+        **kwargs: Passed to `prepare_optcom_model`.
+
+    Returns:
+        tuple[OptComModel, pandas.DataFrame]: `(optcom, summary)`. `summary` has one row
+            per organism, indexed by model position as in `gifbaObject.org_final`, with
+            columns `growth` (abundance-weighted), `duality_gap` and `u_<exchange id>`
+            for each uptake allowance.
+
+    Raises:
+        ImportError: If gurobipy is not installed.
+        RuntimeError: If Gurobi does not reach an optimal solution.
+    """
+    gp = _import_gurobipy()
+    optcom = prepare_optcom_model(community, **kwargs)
+    _solve_optcom(optcom, gp.quicksum(optcom.growth), gp.GRB.MAXIMIZE)
+
+    rows = []
+    for k in range(len(optcom.growth)):
+        row = {
+            "growth": optcom.growth[k].getValue(),
+            "duality_gap": optcom.primal_obj[k].getValue() - optcom.dual_obj[k].getValue(),
+        }
+        row.update({f"u_{ex_id}": u.X for ex_id, u in optcom.uptake[k].items()})
+        rows.append(row)
+
+    return optcom, pd.DataFrame(rows)
+
+
+def optcom_pareto_front(
+    optcom: OptComModel,
+    orgs: tuple[int, int] = (0, 1),
+    n_points: int = 101,
+    tol: float = 1e-6,
+) -> pd.DataFrame:
+    """Trace the OptCom Pareto front of two organisms' growth.
+
+    Requires the `gurobi` extra. Uses the epsilon-constraint method with total growth
+    left free: the front runs from the first organism's best growth while the second is
+    at its maximum, to the first organism's own maximum. At each of `n_points` values
+    `eps` in that range, the second organism's growth is maximized subject to the first
+    growing at least `eps`. Every organism stays at its inner optimum throughout. The
+    temporary constraints are removed and the community-growth objective restored
+    before returning, so `optcom` can be reused.
+
+    Args:
+        optcom (OptComModel): Model from `prepare_optcom_model` or `run_optcom`.
+        orgs (tuple[int, int]): Positions of the two organisms to trade off.
+        n_points (int): Number of points along the front.
+        tol (float): Slack on the epsilon constraints, against solver tolerance.
+
+    Returns:
+        pandas.DataFrame: Columns `First_Org_Flux` and `Second_Org_Max_Flux`, the
+            abundance-weighted growth of `orgs[0]` and `orgs[1]`.
+
+    Raises:
+        ImportError: If gurobipy is not installed.
+        RuntimeError: If Gurobi does not reach an optimal solution.
+    """
+    gp = _import_gurobipy()
+    gm = optcom.model
+    growth1, growth2 = optcom.growth[orgs[0]], optcom.growth[orgs[1]]
+    temp = []
+    try:
+        org2_max = _solve_optcom(optcom, growth2, gp.GRB.MAXIMIZE)
+        org2_con = gm.addConstr(growth2 >= org2_max - tol, name="pareto_org2_max")
+        temp.append(org2_con)
+        org1_left = _solve_optcom(optcom, growth1, gp.GRB.MAXIMIZE)
+        gm.remove(org2_con)
+        temp.remove(org2_con)
+        org1_right = _solve_optcom(optcom, growth1, gp.GRB.MAXIMIZE)
+
+        eps_con = gm.addConstr(growth1 >= org1_left, name="pareto_org1_epsilon")
+        temp.append(eps_con)
+        rows = []
+        for val in np.linspace(org1_left, org1_right, n_points):
+            eps_con.RHS = val - tol
+            rows.append({
+                "First_Org_Flux": val,
+                "Second_Org_Max_Flux": _solve_optcom(optcom, growth2, gp.GRB.MAXIMIZE),
+            })
+    finally:
+        gm.remove(temp)
+        gm.setObjective(gp.quicksum(optcom.growth), gp.GRB.MAXIMIZE)
+        gm.update()
+
+    return pd.DataFrame(rows)

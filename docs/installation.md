@@ -11,7 +11,8 @@ bundled GLPK solver.
 ## Optional extras
 
 ```bash
-# Faster LP solver via optlang (needs a Gurobi license)
+# Faster LP solver via optlang, and required for OptCom: utils.prepare_optcom_model /
+# utils.run_optcom / utils.optcom_pareto_front (needs a Gurobi license)
 pip install "gifba[gurobi] @ git+https://github.com/m-3-lab/giFBA.git@main#subdirectory=package"
 
 # MICOM interop: utils.prep_micom_cfba / utils.prepare_compartmentalized_model_with_micom

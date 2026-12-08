@@ -124,3 +124,67 @@ def test_prepare_compartmentalized_model_with_micom(toy_community) -> None:
     assert comp_model.reactions.get_by_id("EX_A_m").lower_bound == -5
     assert comp_model.reactions.get_by_id("EX_B_m").lower_bound == 0
     assert [_model_state(model) for model in community.models] == before
+
+
+def test_run_optcom_matches_known_growth(toy_community) -> None:
+    pytest.importorskip("gurobipy")
+    for case, expected in [("1_3_parallel", [10.0, 10.0]), ("2_1_crossfeed", [20.0, 10.0])]:
+        _, summary = utils.run_optcom(toy_community(case))
+        # the nonconvex solve stops within Gurobi's default optimality gap
+        assert summary["growth"].tolist() == pytest.approx(expected, abs=1e-4)
+        assert summary["duality_gap"].abs().max() == pytest.approx(0.0, abs=1e-6)
+
+
+def test_run_optcom_organisms_are_at_their_inner_optimum(toy_community) -> None:
+    pytest.importorskip("gurobipy")
+    community = toy_community("2_1_crossfeed")
+    optcom, summary = utils.run_optcom(community)
+    abund = community.rel_abund.flatten()
+
+    # plain FBA with the allocated uptake must reproduce each organism's growth
+    for k, model in enumerate(community.models):
+        with model:
+            for ex in model.exchanges:
+                if ex.id in optcom.uptake[k]:
+                    ex.lower_bound = -optcom.uptake[k][ex.id].X
+            assert abund[k] * model.slim_optimize() == pytest.approx(summary["growth"][k], abs=1e-6)
+
+
+def test_run_optcom_leaves_community_untouched(toy_community) -> None:
+    pytest.importorskip("gurobipy")
+    community = toy_community("2_1_crossfeed")
+    before = [_model_state(model) for model in community.models]
+    utils.run_optcom(community)
+    assert [_model_state(model) for model in community.models] == before
+
+
+@pytest.mark.parametrize(
+    ("case", "left", "right"),
+    [
+        ("1_3_parallel", (10.0, 10.0), (10.0, 10.0)),
+        ("3_competition", (0.0, 10.0), (10.0, 0.0)),
+        ("4_2_coupling", (5.0, 5.0), (10.0, 0.0)),
+    ],
+)
+def test_optcom_pareto_front_ends(toy_community, case: str, left: tuple, right: tuple) -> None:
+    pytest.importorskip("gurobipy")
+    optcom, _ = utils.run_optcom(toy_community(case))
+    front = utils.optcom_pareto_front(optcom, n_points=11)
+
+    assert len(front) == 11
+    first, last = front.iloc[0], front.iloc[-1]
+    assert (first["First_Org_Flux"], first["Second_Org_Max_Flux"]) == pytest.approx(left, abs=1e-4)
+    assert (last["First_Org_Flux"], last["Second_Org_Max_Flux"]) == pytest.approx(right, abs=1e-4)
+
+
+def test_optcom_pareto_front_restores_the_model(toy_community) -> None:
+    gp = pytest.importorskip("gurobipy")
+    optcom, summary = utils.run_optcom(toy_community("3_competition"))
+    n_constrs = optcom.model.NumConstrs
+
+    utils.optcom_pareto_front(optcom, n_points=5)
+
+    optcom.model.optimize()
+    assert optcom.model.Status == gp.GRB.OPTIMAL
+    assert optcom.model.NumConstrs == n_constrs
+    assert optcom.model.ObjVal == pytest.approx(summary["growth"].sum(), abs=1e-6)
