@@ -31,7 +31,7 @@ cd Examples/2_real_models/4_dfba_benchmark && conda run -n M3 python process_res
 
 ## Testing
 - Tests are in `package/tests/`. CI (`.github/workflows/tests.yml`) runs the suite with GLPK on Python 3.10 and 3.13 for every push and PR.
-- `golden_values.py` holds measured reference values for all ten toy models. Re-measure rather than hand-edit, and say in the commit message why the numbers moved.
+- `golden_values.py` holds measured reference values for all twelve toy models. Re-measure rather than hand-edit, and say in the commit message why the numbers moved.
 - `conftest.py` pins the LP solver to GLPK. Keep the pin: the golden values were measured under GLPK, and CI has no Gurobi license.
 - New tests cover behaviour that works today. Track known defects separately, not as `xfail`.
 

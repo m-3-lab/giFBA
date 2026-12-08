@@ -26,5 +26,5 @@ package/gifba.egg-info
 # Temporary pip requirements conda writes during `conda env create/update`
 condaenv.*.requirements.txt
 
-Examples/figures/ICME2026/
+Examples/figures/ICME2026
 

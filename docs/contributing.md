@@ -52,7 +52,7 @@ GLPK on every push and pull request.
 
 - `tests/conftest.py` pins the LP solver to GLPK. The golden values were measured
   under GLPK, and CI has no Gurobi license, so do not remove the pin.
-- `tests/golden_values.py` holds measured reference fluxes for the ten toy models.
+- `tests/golden_values.py` holds measured reference fluxes for the twelve toy models.
   Treat a change there as deliberate: re-measure rather than hand-edit, and explain
   in the commit message why the numbers moved.
 - New tests should cover behaviour that works today. Known defects are tracked

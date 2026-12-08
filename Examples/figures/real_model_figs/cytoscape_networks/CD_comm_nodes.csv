@@ -1,49 +1,49 @@
 ID,Label,Type
+Eggerthella lenta DSM 11767,Eggerthella lenta DSM 11767,Organism
+Bacteroides thetaiotaomicron 3731,Bacteroides thetaiotaomicron 3731,Organism
 Clostridium difficile R20291,Clostridium difficile R20291,Organism
 Clostridium hiranonis TO 931 DSM 13275,Clostridium hiranonis TO 931 DSM 13275,Organism
-Bacteroides thetaiotaomicron 3731,Bacteroides thetaiotaomicron 3731,Organism
-Eggerthella lenta DSM 11767,Eggerthella lenta DSM 11767,Organism
-pro_L[e],L-proline,Metabolite
-phe_L[e],L-phenylalanine,Metabolite
-indole[e],Indole,Metabolite
-biomass[c],Produced biomass,Metabolite
-arg_L[e],L-arginine,Metabolite
-glu_L[e],L-glutamate,Metabolite
-4abut[e],4-Aminobutanoate,Metabolite
-tyr_L[e],L-tyrosine,Metabolite
-malt[e],Maltose,Metabolite
-hspg[e],heparan sulfate proteoglycan,Metabolite
-gly[e],Glycine,Metabolite
-26dap_M[e],"meso-2,6-Diaminoheptanedioate",Metabolite
-so4[e],sulfate,Metabolite
-thymd[e],Thymidine,Metabolite
-h2[e],Hydrogen,Metabolite
-urea[e],Urea,Metabolite
-succ[e],Succinate,Metabolite
-4hoxpacd[e],(4-hydroxyphenyl)acetaldehyde,Metabolite
-hspg_degr_11[e],Heparan sulfate degradation product 11,Metabolite
-h[e],proton,Metabolite
-nh4[e],Ammonium,Metabolite
 h2o[e],Water,Metabolite
-pi[e],hydrogenphosphate,Metabolite
-ac[e],Acetate,Metabolite
-hspg_degr_6[e],Heparan sulfate degradation product 6,Metabolite
-his_L[e],L-histidine,Metabolite
-trp_L[e],L-tryptophan,Metabolite
-leu_L[e],L-leucine,Metabolite
-adn[e],Adenosine,Metabolite
-ala_L[e],L-alanine,Metabolite
-for[e],Formate,Metabolite
 idour[e],L-iduronate,Metabolite
-fru[e],D-Fructose,Metabolite
-etoh[e],Ethanol,Metabolite
-cys_L[e],L-cysteine,Metabolite
-glc_D[e],D-glucose,Metabolite
-orn[e],Ornithine,Metabolite
-thr_L[e],L-threonine,Metabolite
-strch1[e],"starch, structure 1 (1,6-{7[1,4-Glc], 4[1,4-Glc]})",Metabolite
+urea[e],Urea,Metabolite
+ac[e],Acetate,Metabolite
+biomass[c],Produced biomass,Metabolite
+so4[e],sulfate,Metabolite
 co2[e],Carbon dioxide,Metabolite
 cytd[e],Cytidine,Metabolite
-ser_L[e],L-serine,Metabolite
+h2[e],Hydrogen,Metabolite
+phe_L[e],L-phenylalanine,Metabolite
+adn[e],Adenosine,Metabolite
+fru[e],D-Fructose,Metabolite
+ala_L[e],L-alanine,Metabolite
+pi[e],hydrogenphosphate,Metabolite
 na1[e],Sodium,Metabolite
+4hoxpacd[e],(4-hydroxyphenyl)acetaldehyde,Metabolite
+hspg[e],heparan sulfate proteoglycan,Metabolite
+4abut[e],4-Aminobutanoate,Metabolite
+tyr_L[e],L-tyrosine,Metabolite
+h[e],proton,Metabolite
+trp_L[e],L-tryptophan,Metabolite
+for[e],Formate,Metabolite
+glu_L[e],L-glutamate,Metabolite
+26dap_M[e],"meso-2,6-Diaminoheptanedioate",Metabolite
+leu_L[e],L-leucine,Metabolite
+malt[e],Maltose,Metabolite
+cys_L[e],L-cysteine,Metabolite
+etoh[e],Ethanol,Metabolite
+ser_L[e],L-serine,Metabolite
+glc_D[e],D-glucose,Metabolite
+nh4[e],Ammonium,Metabolite
+succ[e],Succinate,Metabolite
+pro_L[e],L-proline,Metabolite
+thr_L[e],L-threonine,Metabolite
+indole[e],Indole,Metabolite
+gly[e],Glycine,Metabolite
+hspg_degr_6[e],Heparan sulfate degradation product 6,Metabolite
+his_L[e],L-histidine,Metabolite
+orn[e],Ornithine,Metabolite
+hspg_degr_11[e],Heparan sulfate degradation product 11,Metabolite
 val_L[e],L-valine,Metabolite
+arg_L[e],L-arginine,Metabolite
+strch1[e],"starch, structure 1 (1,6-{7[1,4-Glc], 4[1,4-Glc]})",Metabolite
+thymd[e],Thymidine,Metabolite
