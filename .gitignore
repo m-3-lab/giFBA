@@ -28,3 +28,5 @@ condaenv.*.requirements.txt
 
 Examples/figures/ICME2026
 
+Examples/3_experimental/data
+

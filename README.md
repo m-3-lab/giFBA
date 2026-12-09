@@ -68,6 +68,4 @@ than taken on faith from generated output.
 
 ## TODO
 
-- [x] Review `Examples/1_toy_models` and apply the same changes, regarding OptCom simulation and plotting to `Examples/2_real_models/2_1_ahallii_binfantis.ipynb` and `Examples/2_real_models/3_cdiff_community.ipynb`
-- [x] Review toy model 2.4 and 2.5 - costly crossfeeding. Incorporate model for unit tests. 
 - [ ] 
