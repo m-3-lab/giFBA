@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from gifba.gifba_object import gifbaObject
 from golden_values import GOLDEN_ENV, GOLDEN_ITERS, GOLDEN_RUNS, TOY_CASES
 
 # Golden values are exactly representable today, but compare with a tolerance
@@ -206,5 +207,43 @@ def test_push_up_mode_matches_golden(run_toy, case):
     assert community.iter_converged == expected_iter
     assert community.periodicity == expected_period
     assert community.simulation_count == expected_sims
+    assert objectives_of(community, org_final) == pytest.approx(expected_objectives, abs=TOL)
+    assert env_final.to_dict() == pytest.approx(GOLDEN_ENV[case], abs=TOL)
+
+
+# Only the runs where Newton reaches the optim fixed point today. 1_x/2_x never
+# overconsume, so they would not exercise _newton_method_x at all.
+@pytest.mark.parametrize(
+    ("case", "allow_under"),
+    [
+        ("3_competition", False),
+        ("4_2_coupling", False),
+        ("4_4_dynamical", False),
+        ("4_4_dynamical", True),
+    ],
+)
+def test_newton_method_matches_golden(run_toy, monkeypatch, case, allow_under):
+    """oc_method="newton" lands on the same fixed point as the default optim method.
+
+    simulation_count is not compared: Newton takes a different number of re-runs
+    to get there.
+    """
+    newton_calls = []
+    original = gifbaObject._newton_method_x
+
+    def counting_newton(self, *args):
+        newton_calls.append(args[0])
+        return original(self, *args)
+
+    monkeypatch.setattr(gifbaObject, "_newton_method_x", counting_newton)
+
+    expected_iter, expected_period, _, expected_objectives = GOLDEN_RUNS[case]
+    community, env_final, org_final = run_toy(
+        case, oc_method="newton", oc_allow_under=allow_under
+    )
+
+    assert newton_calls, "overconsumption correction never ran"
+    assert community.iter_converged == expected_iter
+    assert community.periodicity == expected_period
     assert objectives_of(community, org_final) == pytest.approx(expected_objectives, abs=TOL)
     assert env_final.to_dict() == pytest.approx(GOLDEN_ENV[case], abs=TOL)

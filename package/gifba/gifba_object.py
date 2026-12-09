@@ -853,7 +853,7 @@ class gifbaObject:
                         print("Model idx", model_idx, "    (alpha =", a_i[0],")")
                         print(f"  big V: {V_ij: 3.6f}   mmol/(gT/hr)")
                         print(f"  lil v: {V_ij/a_i[0]: 3.6f}   mmol/(gi/hr)")
-                        print(f"     lb: {lb_ij[0]: 3.6f}   mmol/(gi/hr)")
+                        print(f"     lb: {lb_ij: 3.6f}   mmol/(gi/hr)")
             
             if not self._is_rerun or (self._is_rerun and self._rerun_count ==0):
                 self._ex_over_dict[self.env_fluxes.columns[ex_over]]["x_history"].append(0)
@@ -862,7 +862,7 @@ class gifbaObject:
                 self._ex_over_dict[self.env_fluxes.columns[ex_over]]["iteration_history"].append(iteration)
 
                 # assume n=1 uses this form
-                x_n = env_current[ex_over, 0] / x_denom[0]
+                x_n = env_current[ex_over, 0] / x_denom
                 self._ex_over_dict[self.env_fluxes.columns[ex_over]]["x_history"].append(x_n)
 
             if self._is_rerun and self._rerun_count !=0:
@@ -871,7 +871,7 @@ class gifbaObject:
                     if self.env_fluxes.columns[ex_over] in self.models[model_idx].reactions:
                         lb = self.models[model_idx].reactions.get_by_id(self.env_fluxes.columns[ex_over]).lower_bound
                         break
-                self._ex_over_dict[self.env_fluxes.columns[ex_over]]["x_history"].append(-lb[0])
+                self._ex_over_dict[self.env_fluxes.columns[ex_over]]["x_history"].append(-lb)
                 
             self._ex_over_dict[self.env_fluxes.columns[ex_over]]["oc_history"].append(overconsumption_ratio[ex_over, 0])
 
