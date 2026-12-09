@@ -1,20 +1,20 @@
 ID,Label,Type
-Eubacterium hallii DSM 3353,Eubacterium hallii DSM 3353,Organism
 Bifidobacterium longum infantis ATCC 15697,Bifidobacterium longum infantis ATCC 15697,Organism
-glyglu[e],Glycyl-L-glutamate,Metabolite
-nh4[e],Ammonium,Metabolite
-biomass[c],Produced biomass,Metabolite
-h2[e],Hydrogen,Metabolite
-but[e],Butyrate,Metabolite
-ac[e],Acetate,Metabolite
-ala_L[e],L-alanine,Metabolite
-glc_D[e],D-glucose,Metabolite
-lys_L[e],L-lysine,Metabolite
-h2o[e],Water,Metabolite
-leu_L[e],L-leucine,Metabolite
-pi[e],hydrogenphosphate,Metabolite
-h[e],proton,Metabolite
-4abut[e],4-Aminobutanoate,Metabolite
+Eubacterium hallii DSM 3353,Eubacterium hallii DSM 3353,Organism
 hxan[e],Hypoxanthine,Metabolite
-lac_L[e],L-lactate,Metabolite
+h[e],proton,Metabolite
+h2o[e],Water,Metabolite
+h2[e],Hydrogen,Metabolite
+leu_L[e],L-leucine,Metabolite
+ac[e],Acetate,Metabolite
+but[e],Butyrate,Metabolite
+nh4[e],Ammonium,Metabolite
+lys_L[e],L-lysine,Metabolite
 co2[e],Carbon dioxide,Metabolite
+pi[e],hydrogenphosphate,Metabolite
+ala_L[e],L-alanine,Metabolite
+lac_L[e],L-lactate,Metabolite
+glc_D[e],D-glucose,Metabolite
+biomass[c],Produced biomass,Metabolite
+4abut[e],4-Aminobutanoate,Metabolite
+glyglu[e],Glycyl-L-glutamate,Metabolite
