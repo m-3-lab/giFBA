@@ -4,6 +4,7 @@ from importlib.resources import files
 
 import cobra as cb
 from cobra.util.solver import linear_reaction_coefficients
+import pandas as pd
 import pytest
 
 import gifba
@@ -52,6 +53,54 @@ def test_find_min_medium_matches_community_path(toy_models) -> None:
 def test_find_min_medium_needs_models() -> None:
     with pytest.raises(ValueError):
         utils.find_min_medium()
+
+
+def _stub_minimal_medium(monkeypatch: pytest.MonkeyPatch, uptake: dict[str, float]) -> None:
+    """Make `cobra.medium.minimal_medium` return fixed exchange uptakes, so the combining
+    step is tested independently of which degenerate solution a solver picks."""
+    monkeypatch.setattr(
+        cb.medium, "minimal_medium", lambda *args, **kwargs: pd.Series(uptake, dtype=float)
+    )
+
+
+def test_find_min_medium_adds_base_supply_to_exchange_uptake(toy_models, monkeypatch) -> None:
+    models, _ = toy_models("1_1_single")
+    _stub_minimal_medium(monkeypatch, {"EX_A(e)": 0.05})
+
+    medium = utils.find_min_medium(models=models, base_media={"EX_A(e)": -0.05}, min_growth=0.1)
+
+    assert medium["EX_A(e)"] == pytest.approx(-0.1)
+
+
+def test_find_min_medium_caps_uptake_at_open_bound(toy_models, monkeypatch) -> None:
+    models, _ = toy_models("1_1_single")
+    _stub_minimal_medium(monkeypatch, {"EX_A(e)": 1000.0})
+
+    medium = utils.find_min_medium(models=models, base_media={"EX_A(e)": -0.05}, min_growth=0.1)
+
+    assert medium["EX_A(e)"] == -1000.0
+
+
+def test_find_min_medium_takes_largest_requirement_across_models(toy_models, monkeypatch) -> None:
+    models, _ = toy_models("1_1_single")
+    uptakes = iter([{"EX_A(e)": 0.02}, {"EX_A(e)": 0.3}])
+    monkeypatch.setattr(
+        cb.medium,
+        "minimal_medium",
+        lambda *args, **kwargs: pd.Series(next(uptakes), dtype=float),
+    )
+
+    medium = utils.find_min_medium(
+        models=[models[0], models[0]], base_media={"EX_A(e)": -0.05}, min_growth=0.1
+    )
+
+    assert medium["EX_A(e)"] == pytest.approx(-0.35)
+
+
+def test_find_min_medium_raises_when_growth_unreachable(toy_models) -> None:
+    models, _ = toy_models("1_1_single")
+    with pytest.raises(ValueError, match="No minimal medium"):
+        utils.find_min_medium(models=models, min_growth=1e6)
 
 
 

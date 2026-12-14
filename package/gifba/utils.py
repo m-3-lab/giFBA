@@ -76,9 +76,19 @@ def find_min_medium(
 ) -> dict[str, float]:
     """Derive a minimal medium that supports growth of every model.
 
-    Runs `cobra.medium.minimal_medium` on each model with `base_media` added as sinks,
-    then takes the per-exchange maximum across models, unioned with `base_media`. Pass
-    either a `community` or explicit `models`/`base_media`/`min_growth`.
+    Each model gets `base_media` as free sinks and every exchange opened to ±1000, and
+    `cobra.medium.minimal_medium` picks the fewest exchanges it must import through to
+    reach `min_growth`. A model's requirement for an exchange is its exchange uptake plus
+    its `base_media` amount, since a model short of a base component takes both. The
+    returned uptake for each exchange is the largest requirement of any single model, so
+    `base_media` components are always included at no less than their given amounts.
+
+    The MILP minimises how many components are added, not how much of each is taken up:
+    uptakes of added components are whatever the solver returned and can reach the 1000
+    cap. Imports smaller than roughly the solver's integrality tolerance times 1000 may
+    go uncounted as components (see `cobra.medium.minimal_medium`).
+
+    Pass either a `community` or explicit `models`/`base_media`/`min_growth`.
 
     Args:
         community (gifbaObject, optional): Community whose `media` is a
@@ -94,7 +104,9 @@ def find_min_medium(
         dict[str, float]: Media dict of negative (uptake) fluxes keyed by exchange ID.
 
     Raises:
-        ValueError: If neither `community` nor `models` is given.
+        ValueError: If neither `community` nor `models` is given, or if no medium lets
+            some model reach `min_growth` (or the solver fails to find one; GLPK does on
+            some genome-scale models).
     """
     if community is not None:
         if isinstance(community.media, list):
@@ -110,28 +122,40 @@ def find_min_medium(
     base_media = {ex: abs(flux) for ex, flux in (base_media or {}).items()}
     min_growth = 0.1 if min_growth is None else min_growth
 
-    min_medium = []
+    open_bound = 1000.0
+    requirements = []
     for model in models:
         with model as model_copy:
+            supplied = {}
             for rxn_id, uptake in base_media.items():
                 if rxn_id in model_copy.exchanges:
                     met = list(model_copy.exchanges.get_by_id(rxn_id).metabolites.keys())[0]
-                    model_copy.add_boundary(met, type="sink", reaction_id=rxn_id+'_tmp',lb=-1*uptake,ub=1000)
-                
+                    model_copy.add_boundary(
+                        met, type="sink", reaction_id=rxn_id + "_tmp", lb=-uptake, ub=open_bound
+                    )
+                    supplied[rxn_id] = uptake
+
             for ex in model_copy.exchanges:
-                ex.lower_bound = -1000
-                ex.upper_bound = 1000
+                ex.bounds = (-open_bound, open_bound)
 
-            model_min_medium = cb.medium.minimal_medium(model_copy, min_growth,minimize_components=True)
+            model_min_medium = cb.medium.minimal_medium(
+                model_copy, min_growth, minimize_components=True
+            )
+            if model_min_medium is None:
+                raise ValueError(
+                    f"No minimal medium found for model '{model.id}' at min_growth={min_growth}. "
+                    "Check that the model can reach it, or try another solver."
+                )
 
-            if model_min_medium is not None:
-                min_medium.append(pd.Series(model_min_medium.to_dict(), dtype=float))
-    min_medium.append(pd.Series(base_media, dtype=float)) # add base media to ensure all components are included
-    
-    min_medium = pd.concat(min_medium, axis=1).fillna(0)
-    min_medium = (- 1* min_medium.max(axis=1)).to_dict() # convert to uptake and dict
+            exchange_uptake = pd.Series(model_min_medium.to_dict(), dtype=float)
+            requirements.append(
+                exchange_uptake.add(pd.Series(supplied, dtype=float), fill_value=0.0)
+            )
+    # Keeps base components that no model can exchange.
+    requirements.append(pd.Series(base_media, dtype=float))
 
-    return min_medium
+    max_requirement = pd.concat(requirements, axis=1).fillna(0.0).max(axis=1)
+    return (-max_requirement.clip(upper=open_bound)).to_dict()
 
 
 def check_rel_abund(rel_abund, n_models):

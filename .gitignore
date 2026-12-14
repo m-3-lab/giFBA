@@ -20,6 +20,7 @@ __pycache__/
 Examples/2_real_models/4_dfba_benchmark/data/raw/Benchmark_AH_BI/
 Examples/2_real_models/4_dfba_benchmark/data/raw/Benchmark_N_orgs/
 Examples/2_real_models/4_dfba_benchmark/data/raw/Benchmark_AH_BI_vary_ra/
+Examples/2_real_models/4_dfba_benchmark/data/raw/Benchmark_N_orgs_12092026/
 
 package/gifba.egg-info
 
@@ -30,3 +31,8 @@ Examples/figures/ICME2026
 
 Examples/3_experimental/data
 
+
+# in vitro simulations: per-task outputs, scratch models and SLURM logs
+Examples/3_experimental/results/*/
+Examples/3_experimental/work/
+Examples/3_experimental/vacc_scripts/logs/

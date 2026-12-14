@@ -48,7 +48,7 @@ def add_rel_abund_columns(df: pd.DataFrame, config_name: str) -> pd.DataFrame:
         `df` with the relative-abundance columns updated.
     """
     rel_abund_cols, rel_abund_metrics = bau.compute_rel_abund_metrics(df["rel_abund"], config_name)
-    if config_name == "N_orgs":
+    if config_name.startswith("N_orgs"):
         rel_abund_metrics = rel_abund_metrics.rename(
             columns=dict(zip(rel_abund_metrics.columns, rel_abund_cols))
         )

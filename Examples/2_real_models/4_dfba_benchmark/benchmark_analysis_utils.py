@@ -135,6 +135,9 @@ PRESETS: dict[str, ExperimentConfig] = {
     "N_orgs": ExperimentConfig(
         name="N_orgs", results_dir="Benchmark_N_orgs", binning=DEFAULT_BINNING
     ),
+    "N_orgs_12092026": ExperimentConfig(
+        name="N_orgs_12092026", results_dir="Benchmark_N_orgs_12092026", binning=DEFAULT_BINNING
+    )
 }
 
 #: Columns kept on the giFBA side of the efficiency comparison.
@@ -338,8 +341,8 @@ def compute_rel_abund_metrics(rel_abund: pd.Series, config_name: str) -> pd.Seri
         col_name = "rel_abund_org_0"
         return col_name, rel_abund.apply(lambda x: x[0] if isinstance(x, list) and len(x) > 0 else np.nan)
     else:
-        if config_name != "N_orgs":
-            raise ValueError(f"Unknown config_name {config_name!r}; expected 'AH_BI' or 'N_orgs'.")
+        if not config_name.startswith("N_orgs"):
+            raise ValueError(f"Unknown config_name {config_name!r}; expected 'AH_BI' or an 'N_orgs*' preset.")
         col_names = ["min_rel_abund", "max_rel_abund", "mean_rel_abund", "std_rel_abund"]
         rel_abund_df = pd.DataFrame(rel_abund.tolist(), index=rel_abund.index)
         return col_names, rel_abund_df.agg(["min", "max", "mean", "std"], axis=1)
