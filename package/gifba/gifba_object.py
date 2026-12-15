@@ -92,10 +92,12 @@ class gifbaObject:
         oc_method (str): Overconsumption-correction algorithm, `"optim"` for a scipy-based 
             LP-optimization approach or `"newton"` for a Newton-Raphson approach. Defaults 
             to `"optim"`.
-        oc_allow_under (bool): If True (default), overconsumption correction only scales
-            uptake down, and any consumption ratio at or below 1 is accepted. If False, a
-            metabolite left underconsumed after a correction is pushed back up until its
-            consumption ratio is exactly 1 (the original behaviour).
+        oc_max_reruns (int): Overconsumption corrections allowed per metabolite per iteration.
+            A metabolite that reaches the limit triggers a `UserWarning`, keeps its current cap
+            for the rest of the iteration and is recorded in `oc_unresolved`. Defaults to 50.
+        oc_allow_under (bool): Deprecated and ignored; passing it emits a `DeprecationWarning`.
+            Every metabolite capped in an iteration now ends at a consumption ratio of 1 unless
+            its cap no longer binds any organism.
         community_id (str | None): Optional label for the community, used by
             `utils.prepare_compartmentalized_model*`.
         debug (bool): Verbose per-iteration/per-rerun debug printing - primarily included 
@@ -131,6 +133,11 @@ class gifbaObject:
         metabolite_id_to_name (dict[str, str]): Metabolite ID to name lookup, used for
             reporting. Set by `create_vars`.
         model_names (dict[int, str]): `{model_index: model.name}`. Set by `create_vars`.
+        oc_log (list[dict]): One entry per overconsumption correction, with keys `iteration`,
+            `rerun`, `exchange`, `action` ("cap", "lift" or "refill"), `X` (per-gram cap, None
+            for "lift"), `ratio_before` and `ratio_after`. Set by `run_gifba`.
+        oc_unresolved (list[dict]): Metabolites that reached `oc_max_reruns`, as
+            `{"iteration", "exchange", "ratio"}`. Set by `run_gifba`.
     """
 
     def __init__(self, models, media, rel_abund="equal",
@@ -690,22 +697,31 @@ class gifbaObject:
         """
         Decide the next overconsumption correction for the current iteration, without applying it.
 
+        Ratios count gross uptake only (see `_uptake_ratio()`) and are rounded to
+        `self.oc_rounding` before any comparison with 1. Frozen exchanges (those that reached
+        `self.oc_max_reruns`) are skipped and keep their current cap.
+
         [Flow / Hierarchy]
-        Call `_consumption_state()` for the gross-uptake consumption ratio of every exchange.
-        Mask out frozen exchanges (those that reached `self.oc_max_reruns`).
-        If the largest rounded ratio is above 1 (or, with `oc_allow_under=False`, below 1 after a
-            correction), pick that exchange. If it has used up its re-runs, warn, freeze it and
-            decide again.
-        Call `_optim_method_x()` or `_newton_method_x()` for the new cap X.
+        Call `_consumption_state()` for the consumption ratio of every exchange.
+        1. Over: if some ratio is above 1, pick the largest. Call `_optim_method_x()` or
+            `_newton_method_x()` for its new cap X and return a "cap" action.
+        2. Stale: otherwise, among exchanges capped earlier in this iteration, find those with a
+            ratio below 1 while at least one organism's per-gram uptake is still at the cap
+            (within `10**-oc_rounding`). Return a "push_up" action for the one with the lowest
+            ratio. A capped exchange that nobody is held at is left alone.
+        3. Done: otherwise return None.
+        If the picked exchange has used its re-run budget, call `_freeze()` and decide again.
 
         Args:
             iteration (int): The current iteration number for the simulation.
 
         State Inputs (Attributes Used):
-            self.oc_method (str): "optim" or "newton", the solver for the cap X.
+            self.oc_method (str): "optim" or "newton", the solver for the cap X in step 1.
             self.oc_rounding (int): Decimal places used to compare ratios with 1.
             self.oc_max_reruns (int): Corrections allowed per metabolite per iteration.
+            self._oc_caps (dict[str, float]): Per-gram cap X of each exchange capped this iteration.
             self._oc_rerun_counts (dict[str, int]): Corrections applied per exchange so far.
+            self._oc_frozen (set[str]): Exchanges excluded from further corrections.
 
         State Modified (Side Effects):
             self._oc_frozen (set[str]): Gains any exchange that reached its re-run limit.
@@ -714,12 +730,14 @@ class gifbaObject:
 
         Returns:
             dict | None: None when no correction is needed. Otherwise the action, with keys
-                `exchange_idx` (int), `action` ("cap"), `X` (float) and `ratio_before` (float).
+                `exchange_idx` (int), `action` ("cap" or "push_up"), `X` (float, None for
+                "push_up") and `ratio_before` (float).
 
         Calls:
             - `self._consumption_state(iteration)`
             - `self._optim_method_x(iteration, overconsumption_ratio, org_exchange_fluxes, env_current)`
             - `self._newton_method_x(iteration, overconsumption_ratio, org_exchange_fluxes, env_current)`
+            - `self._freeze(iteration, ex_id, ratio)`
         """
         overconsumption_ratio, org_exchange_fluxes, env_current = self._consumption_state(iteration)
 
@@ -1005,19 +1023,17 @@ class gifbaObject:
 
     def _newton_method_x(self, iteration, overconsumption_ratio, org_exchange_fluxes, env_current):
         """
-        Finds a universal cap X for each metabolite to balance community consumption with available
-        media. Handles over-consumption (pull down) and, when `oc_allow_under` is False,
-        under-consumption after a correction (push up). Uses a
+        Finds a universal cap X on the most overconsumed metabolite (pull down only). Uses a
         deg 1 Newton method to infer the next best X based on the previous two runs of the flux function.
+        Stale caps are pushed up by `_apply_oc_action()`, shared with the optim method.
 
         Args:
             iteration (int): The current iteration number for the simulation. Used to index into the
                 environmental and organism fluxes DataFrames to check for over-consumption of
                 metabolites.
-            overconsumption_ratio (np.ndarray): An array indicating the over-consumption factor for each
-                environmental metabolite. Values greater than 1 indicate over-consumption, while values
-                less than 1 indicate under-consumption. Maximum value (above 1) indicates there exists
-                a scaling factor for the metabolite to balance consumption with availability.
+            overconsumption_ratio (np.ndarray): Gross-uptake consumption ratio per exchange, frozen
+                exchanges masked to 0. The largest entry above 1 is the one capped.
+                Size=(n_exchanges, 1).
             org_exchange_fluxes (np.ndarray): An array of the organism exchange fluxes for the current iteration.
             env_current (np.ndarray): An array of the environmental fluxes for the current iteration.
 
@@ -1030,10 +1046,15 @@ class gifbaObject:
                 over-consumed metabolite.
         
         State Modified (Side Effects):
-            self._env_scaling_factors (np.ndarray): Updated scaling factors for the environmental fluxes.
             self._ex_over_dict (dict): Updated with the new X value, Over-Consumption factor, rerun
                 count, and iteration number for the over-consumed metabolite.
             self._ex_over (int): Updated with the index of the currently over-consumed exchange reaction.
+            self._rerun_count (int): Reset to 0 when the capped exchange differs from the last one.
+
+        Returns:
+            tuple[int, float] | None: None if no ratio is above 1. Otherwise a tuple containing:
+                - int: Column index of the capped exchange.
+                - float: The cap X. Units in ( mmol/(gi * hr) ).
         """
         # reset if different ex is overconsumed on re-run
         if self._is_rerun and overconsumption_ratio.max() != 1:
