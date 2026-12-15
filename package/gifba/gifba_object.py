@@ -580,7 +580,7 @@ class gifbaObject:
                 V_ij (mmol/(gT * hr)).
         """
         # run check growth
-        growth_check = self.models[model_idx].slim_optimize()
+        growth_check = self.models[model_idx].slim_optimize(error_value=0.0)
         
         if self.debug:
             if model_idx == 0:
@@ -742,12 +742,12 @@ class gifbaObject:
         # 1. Gather current individual fluxes (normalized by abundance)
         # org_exchange_fluxes is total weighted flux (a_i * v_i). We want internal flux v_i.
         rel_abund = self.rel_abund.flatten()
-        v_ij_magnitudes = np.abs(org_exchange_fluxes[ex_over, :]) / rel_abund
+        v_ij_magnitudes = max(0, -1 * org_exchange_fluxes[ex_over, :] / rel_abund)  # uptake = positive, secretion = 0
 
         # 2. Define the community response function
         def residual(X):
             # Total = sum( abundance * min(Cap, Individual_Flux) )
-            total_flux = np.sum(rel_abund * np.minimum(X, v_ij_magnitudes))
+            total_flux = np.sum(rel_abund * np.minimum( X, v_ij_magnitudes ))
             return total_flux - self.env_fluxes.loc[(iteration, 0), self.env_fluxes.columns[ex_over]] # residual = total_flux - media_flux (want to find X where residual = 0)
 
         # 3. Determine Search Brackets
