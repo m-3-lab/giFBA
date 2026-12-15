@@ -1,5 +1,7 @@
 """Core giFBA simulation object."""
 
+import warnings
+
 import cobra as cb
 import numpy as np
 import pandas as pd
@@ -148,6 +150,7 @@ class gifbaObject:
         self.oc_rounding = kwargs.get("oc_rounding", ROUND)
         self.oc_method = kwargs.get("oc_method", "optim")
         self.oc_allow_under: bool = kwargs.get("oc_allow_under", True)
+        self.oc_max_reruns: int = kwargs.get("oc_max_reruns", 50)
 
         # optional user parameters
         self.community_id = kwargs.get("community_id", None)
@@ -259,6 +262,13 @@ class gifbaObject:
         # create storage variables
         self.create_vars()
         self.simulation_count = 0
+
+        # reset overconsumption-correction records for this run
+        self.oc_log = []
+        self.oc_unresolved = []
+        self._oc_n_resolves = 0
+        self._ex_over = None
+        self._ex_over_dict = {ex: {"x_history": [], "oc_history": [], "iteration_history": [], "rerun_history": []} for ex in self.env_fluxes.columns}
 
         # run iterations
         for iteration in range(self.n_iterations):
@@ -520,65 +530,306 @@ class gifbaObject:
         # Placeholder for Anderson acceleration method implementation
         raise NotImplementedError("Anderson acceleration method is not yet implemented.")
         
-    def _flux_function(self, iteration):
+    def _flux_function(self, iteration: int) -> None:
         """
-        Apply the flux function for each model in the community for the given iteration. This method 
-        wraps around methods to initialize the environemnt and simulation. The method applies the giFBA 
-        method to handle overconsumption through recursive subroutine calls to itself, adjusting the 
-        environmental fluxes as necessary.
+        Simulate every organism for one iteration, correcting overconsumption until consumption
+        matches the environment.
 
         [Flow / Hierarchy]
-        If this is the first run of the iteration, initialize the environmental scaling factors based 
-            on the relative abundances of the models.
-        Per Model, call `_set_env()` to set the exchange reactions of the model to match the current 
-            environmental fluxes for the iteration (scaled by fractions defined by 
-            `self._env_scaling_factors`).
-        Per Model, call `_sim_fba()` to simulate the fluxes for the model using the specified FBA method
-            (either "pfba" or "fba") and store the resulting fluxes in the `self.org_fluxes` DataFrame.
-        After simulating all models, call `_check_overconsumption()` to check for overconsumption of 
-            environmental metabolites. If overconsumption is detected, the method will recursively call 
-            itself to re-run the flux function with adjusted environmental fluxes
-        
+        Initialize the environmental scaling factors (reciprocal of each organism's relative
+            abundance) and clear the cap registry, re-run counters and frozen set. Caps do not
+            carry across iterations.
+        Call `_solve_models()` to simulate every organism on the uncapped environment.
+        Loop: call `_check_overconsumption()` for the next correction. If it returns None, stop.
+            Otherwise call `_apply_oc_action()`, which changes one metabolite's cap and
+            re-solves. The per-metabolite limit `self.oc_max_reruns` bounds the loop.
+
         Args:
-            iteration (int): The current iteration number for the simulation. Used to index into the 
-            environmental and organism fluxes DataFrames to update the media conditions for the next 
-            iteration.
-        
-        State Inputs (Attributes Used):
-            self._is_rerun (bool): A flag indicating whether this is a re-run of the flux function due 
-                to overconsumption. If True, the environmental scaling factors are not re-initialized.
-            self._env_scaling_factors (np.ndarray): An array of scaling factors for the environmental 
-                fluxes. Initialized to be reciprocal of the relative abundances of the models on the 
-                first run of the iteration. After overconsumption, array is updated at given 
-                overconsumed indices to scale down the environmental fluxes for the next run.
-        
+            iteration (int): The current iteration number for the simulation. Used to index into the
+                environmental and organism fluxes DataFrames.
+
         State Modified (Side Effects):
-            self._env_scaling_factors (np.ndarray): Updated/Initialized scaling factors for the 
-                environmental fluxes.
-        
+            self._env_scaling_factors (np.ndarray): Per-organism multipliers on the environmental
+                fluxes, used by `_set_env()` to set exchange lower bounds. Size=(n_models, n_exchanges).
+            self._oc_caps (dict[str, float]): Exchange ID to per-gram cap X for the metabolites capped
+                in this iteration. Units in ( mmol/(gi * hr) ).
+            self._oc_rerun_counts (dict[str, int]): Exchange ID to the number of corrections applied
+                to it in this iteration.
+            self._oc_frozen (set[str]): Exchanges that reached `self.oc_max_reruns` in this iteration.
+            self._is_rerun (bool): False here, True once any correction re-solves the organisms.
+            self._rerun_count (int): Re-solves since the start of the iteration (also reset by the
+                Newton method when it switches metabolite).
+
+        Calls:
+            - `self._solve_models(iteration)`
+            - `self._check_overconsumption(iteration)`
+            - `self._apply_oc_action(iteration, action)`
+        """
+        # initialize scaling factors: each organism sees env_j / a_i
+        self._env_scaling_factors = np.ones((self.num_models, len(self.exchange_ids)))  # (n_org, n_ex)
+        for model_idx in range(self.num_models):
+            self._env_scaling_factors[model_idx, :] = self._env_scaling_factors[model_idx, :] / self.rel_abund[model_idx]
+
+        # reset cap state for this iteration
+        self._is_rerun = False
+        self._rerun_count = 0
+        self._oc_caps = {}
+        self._oc_rerun_counts = {}
+        self._oc_frozen = set()
+
+        # simulate each organism on the uncapped environment
+        self._solve_models(iteration)
+
+        # correct one metabolite per re-run until nothing needs correcting
+        while True:
+            action = self._check_overconsumption(iteration)
+            if action is None:
+                break
+            self._apply_oc_action(iteration, action)
+
+        return
+
+    def _solve_models(self, iteration: int) -> None:
+        """
+        Set each organism's environment and simulate it.
+
+        Args:
+            iteration (int): The current iteration number for the simulation.
+
         Calls:
             - `self._set_env(iteration, model_idx)`
             - `self._sim_fba(iteration, model_idx)`
-            - `self._check_overconsumption(iteration)`
         """
-        # # define env bounds per organism for the current iteration
-        if not(self._is_rerun): # if first run of iteration, just initialize scaled by rel abund only otherwise do nothing
-            self._env_scaling_factors = np.ones((self.num_models, len(self.exchange_ids)))  # initialize update rate (used to scale ex flux bounds
-            for model_idx in range(self.num_models):
-                self._env_scaling_factors[model_idx, :] = self._env_scaling_factors[model_idx, :] / self.rel_abund[model_idx]
-
-        # simulate each organism
+        # each organism's LP depends only on its own bounds, so only organisms whose bound on
+        # the changed exchange moved need re-solving; re-solving all of them is simpler
         for model_idx in range(self.num_models):
-            # if self.verbose: print(" Simulating model:", model_idx+1, " of ", self.num_models)
-            # set media
             self._set_env(iteration, model_idx)
-
-            # simulate each org
             self._sim_fba(iteration, model_idx)
+        return
 
-        # check over consumption
-        self._check_overconsumption(iteration)
+    def _consumption_state(self, iteration: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Read the current iteration's media and organism exchange fluxes and their consumption ratio.
 
+        Args:
+            iteration (int): The current iteration number for the simulation.
+
+        Returns:
+            tuple[np.ndarray, np.ndarray, np.ndarray]: A tuple containing:
+                - np.ndarray: Gross-uptake consumption ratio, see `_uptake_ratio()`.
+                    Size=(n_exchanges, 1).
+                - np.ndarray: Abundance-weighted exchange fluxes V_ij, uptake negative.
+                    Size=(n_exchanges, n_models). Units in ( mmol/(gT * hr) ).
+                - np.ndarray: Available media f_j, uptake available positive. Size=(n_exchanges, 1).
+                    Units in ( mmol/(gT * hr) ).
+        """
+        env_current = self.env_fluxes.loc[iteration, 0][:].to_numpy().reshape(-1, 1)   # (n_ex, 1) # uptake = positive
+        org_exchange_fluxes = self.org_fluxes.loc[:, iteration, 0][self.env_fluxes.columns].to_numpy().T  # (n_ex, n_org) # uptake = negative
+        overconsumption_ratio = _uptake_ratio(org_exchange_fluxes, env_current)  # (n_ex, 1)
+        return overconsumption_ratio, org_exchange_fluxes, env_current
+
+    def _set_cap(self, ex_idx: int, cap: float, env_flux: float) -> None:
+        """
+        Cap every organism's per-gram uptake of one exchange at X.
+
+        Args:
+            ex_idx (int): Column index of the exchange in `self.env_fluxes`.
+            cap (float): Per-gram cap X. Units in ( mmol/(gi * hr) ).
+            env_flux (float): Current media flux f_j of the exchange. Units in ( mmol/(gT * hr) ).
+
+        State Modified (Side Effects):
+            self._oc_caps (dict[str, float]): Records X for the exchange.
+            self._env_scaling_factors (np.ndarray): Column `ex_idx` set so that scaling * f_j = X.
+        """
+        self._oc_caps[self.env_fluxes.columns[ex_idx]] = cap
+        self._env_scaling_factors[:, ex_idx] = cap / env_flux
+        return
+
+    def _lift_cap(self, ex_idx: int) -> None:
+        """
+        Remove the cap on one exchange, restoring each organism's share to f_j / a_i.
+
+        Args:
+            ex_idx (int): Column index of the exchange in `self.env_fluxes`.
+
+        State Modified (Side Effects):
+            self._oc_caps (dict[str, float]): Drops the exchange.
+            self._env_scaling_factors (np.ndarray): Column `ex_idx` reset to 1 / a_i.
+        """
+        self._oc_caps.pop(self.env_fluxes.columns[ex_idx], None)
+        self._env_scaling_factors[:, ex_idx] = 1.0 / self.rel_abund.flatten()
+        return
+
+    def _resolve(self, iteration: int) -> None:
+        """
+        Re-solve every organism after a cap change and count the re-run.
+
+        Args:
+            iteration (int): The current iteration number for the simulation.
+
+        State Modified (Side Effects):
+            self._is_rerun (bool): Set to True.
+            self._rerun_count (int): Incremented by 1.
+            self._oc_n_resolves (int): Incremented by 1; never reset by the Newton method.
+
+        Calls:
+            - `self._solve_models(iteration)`
+        """
+        self._is_rerun = True
+        self._rerun_count += 1
+        self._oc_n_resolves += 1
+        self._solve_models(iteration)
+        return
+
+    def _check_overconsumption(self, iteration: int) -> dict | None:
+        """
+        Decide the next overconsumption correction for the current iteration, without applying it.
+
+        [Flow / Hierarchy]
+        Call `_consumption_state()` for the gross-uptake consumption ratio of every exchange.
+        Mask out frozen exchanges (those that reached `self.oc_max_reruns`).
+        If the largest rounded ratio is above 1 (or, with `oc_allow_under=False`, below 1 after a
+            correction), pick that exchange. If it has used up its re-runs, warn, freeze it and
+            decide again.
+        Call `_optim_method_x()` or `_newton_method_x()` for the new cap X.
+
+        Args:
+            iteration (int): The current iteration number for the simulation.
+
+        State Inputs (Attributes Used):
+            self.oc_method (str): "optim" or "newton", the solver for the cap X.
+            self.oc_rounding (int): Decimal places used to compare ratios with 1.
+            self.oc_max_reruns (int): Corrections allowed per metabolite per iteration.
+            self._oc_rerun_counts (dict[str, int]): Corrections applied per exchange so far.
+
+        State Modified (Side Effects):
+            self._oc_frozen (set[str]): Gains any exchange that reached its re-run limit.
+            self.oc_unresolved (list[dict]): Gains an entry (`iteration`, `exchange`, `ratio`) per
+                frozen exchange.
+
+        Returns:
+            dict | None: None when no correction is needed. Otherwise the action, with keys
+                `exchange_idx` (int), `action` ("cap"), `X` (float) and `ratio_before` (float).
+
+        Calls:
+            - `self._consumption_state(iteration)`
+            - `self._optim_method_x(iteration, overconsumption_ratio, org_exchange_fluxes, env_current)`
+            - `self._newton_method_x(iteration, overconsumption_ratio, org_exchange_fluxes, env_current)`
+        """
+        overconsumption_ratio, org_exchange_fluxes, env_current = self._consumption_state(iteration)
+
+        if self.debug:
+            print("\nenv fluxes (mmol/(gT/hr)):")
+            print(self.env_fluxes.loc[iteration, 0].T)
+            print("\norg fluxes (mmol/(gT/hr)):")
+            print(self.org_fluxes.loc[:, iteration, 0][self.env_fluxes.columns])
+            print("#"*45)
+            print()
+
+        while True:
+            # frozen exchanges keep their current cap and drop out of later decisions
+            masked_ratio = overconsumption_ratio.copy()
+            for ex_id in self._oc_frozen:
+                masked_ratio[self.env_fluxes.columns.get_loc(ex_id), 0] = 0.0
+
+            # rounding avoids re-runs on numerical noise around a ratio of 1
+            max_ratio = masked_ratio.max().round(self.oc_rounding)
+            push_up = self.oc_allow_under is False and self._rerun_count != 0 and max_ratio < 1
+            if not (max_ratio > 1 or push_up):
+                return None
+
+            # stop correcting a metabolite once it has used its re-run budget
+            ex_idx = int(np.argmax(masked_ratio))
+            ex_id = self.env_fluxes.columns[ex_idx]
+            if self._oc_rerun_counts.get(ex_id, 0) >= self.oc_max_reruns:
+                self._freeze(iteration, ex_id, float(overconsumption_ratio[ex_idx, 0]))
+                continue
+            break
+
+        # solve for the new cap X on the chosen exchange
+        if self.oc_method == "newton":
+            result = self._newton_method_x(iteration, masked_ratio, org_exchange_fluxes, env_current)
+        else:
+            result = self._optim_method_x(iteration, masked_ratio, org_exchange_fluxes, env_current)
+        if result is None:
+            return None
+        ex_idx, cap = result
+
+        return {
+            "exchange_idx": ex_idx,
+            "action": "cap",
+            "X": cap,
+            "ratio_before": float(overconsumption_ratio[ex_idx, 0]),
+        }
+
+    def _freeze(self, iteration: int, ex_id: str, ratio: float) -> None:
+        """
+        Warn that an exchange reached its re-run limit and keep its current cap for the iteration.
+
+        Args:
+            iteration (int): The current iteration number for the simulation.
+            ex_id (str): The exchange that reached `self.oc_max_reruns`.
+            ratio (float): Its current consumption ratio.
+
+        State Modified (Side Effects):
+            self._oc_frozen (set[str]): Gains `ex_id`.
+            self.oc_unresolved (list[dict]): Gains `{"iteration", "exchange", "ratio"}`.
+        """
+        warnings.warn(
+            f"Iteration {iteration}: {ex_id} reached oc_max_reruns={self.oc_max_reruns} with "
+            f"consumption ratio {ratio:.{self.oc_rounding}f}; keeping its current cap.",
+            UserWarning,
+            stacklevel=2,
+        )
+        self._oc_frozen.add(ex_id)
+        self.oc_unresolved.append({"iteration": iteration, "exchange": ex_id, "ratio": ratio})
+        return
+
+    def _apply_oc_action(self, iteration: int, action: dict) -> None:
+        """
+        Apply one correction from `_check_overconsumption()`, re-solve, and log it.
+
+        [Flow / Hierarchy]
+        Count the correction against the exchange's re-run budget.
+        For "cap", call `_set_cap()` then `_resolve()`.
+        Append an entry to `self.oc_log` with the ratio after the re-solve.
+
+        Args:
+            iteration (int): The current iteration number for the simulation.
+            action (dict): The correction, as returned by `_check_overconsumption()`.
+
+        State Modified (Side Effects):
+            self._oc_rerun_counts (dict[str, int]): Incremented for the corrected exchange.
+            self.oc_log (list[dict]): Gains one entry with keys `iteration`, `rerun`, `exchange`,
+                `action`, `X`, `ratio_before` and `ratio_after`.
+
+        Calls:
+            - `self._set_cap(ex_idx, cap, env_flux)`
+            - `self._resolve(iteration)`
+            - `self._consumption_state(iteration)`
+        """
+        ex_idx = action["exchange_idx"]
+        ex_id = self.env_fluxes.columns[ex_idx]
+        env_flux = float(self.env_fluxes.loc[(iteration, 0), ex_id])
+        self._oc_rerun_counts[ex_id] = self._oc_rerun_counts.get(ex_id, 0) + 1
+
+        # apply the cap and re-solve
+        cap = action["X"]
+        self._set_cap(ex_idx, cap, env_flux)
+        self._resolve(iteration)
+        if self.debug: print(f"  X = {cap:.6f}")
+
+        # log the correction with the ratio it produced
+        ratio_after, _, _ = self._consumption_state(iteration)
+        self.oc_log.append({
+            "iteration": iteration,
+            "rerun": self._oc_n_resolves,
+            "exchange": ex_id,
+            "action": action["action"],
+            "X": cap,
+            "ratio_before": action["ratio_before"],
+            "ratio_after": float(ratio_after[ex_idx, 0]),
+        })
         return
 
     def _set_env(self, iteration, model_idx):
@@ -656,142 +907,42 @@ class gifbaObject:
         # do nothing otherwise - already initiated as zeros!
         return
     
-    def _check_overconsumption(self, iteration):
+    def _optim_method_x(self,
+                        iteration: int,
+                        overconsumption_ratio: np.ndarray,
+                        org_exchange_fluxes: np.ndarray,
+                        env_current: np.ndarray
+                        ) -> tuple[int, float]:
         """
-        Check over-consumption of environmental metabolites. If over-consumption occurs, environmental 
-        bounds are scaled down in accordance with the over-consumption method chosen (Newton method or
-        Optimization method) followed by re-running the flux function. If no over-consumption occurs, 
-        the function returns without modifying the environmental fluxes.
-
-        [Flow / Hierarchy]
-        Pull the environmental fluxes and organism fluxes for the current iteration.
-        Calculate the total organism fluxes for each environmental metabolite.
-        Check if any environmental metabolite is over-consumed (i.e., total organism flux exceeds
-            available environmental flux).
-        If over-consumption is detected, call the appropriate method (either `self._optim_method_x` or 
-            `self._newton_method_x`) to adjust the environmental fluxes. Either method will determine a
-            scaling factor (identical for each model) to apply to the environmental fluxes for the next 
-            run, so metabolite consumption does not exceed availability (or, with
-            `oc_allow_under=False`, matches it exactly).
-        Re-run the flux function with the adjusted environmental fluxes.
+        Find the shared per-gram cap X on the most overconsumed metabolite by water-filling.
 
         Args:
-            iteration (int): The current iteration number for the simulation. Used to index into the 
-                environmental and organism fluxes DataFrames to check for over-consumption of metabolites.
-        
+            iteration (int): The current iteration number for the simulation.
+            overconsumption_ratio (np.ndarray): Consumption ratio per exchange, frozen exchanges
+                masked to 0. The largest entry is the one capped. Size=(n_exchanges, 1).
+            org_exchange_fluxes (np.ndarray): Abundance-weighted exchange fluxes V_ij, uptake
+                negative. Size=(n_exchanges, n_models). Units in ( mmol/(gT * hr) ).
+            env_current (np.ndarray): Available media f_j. Size=(n_exchanges, 1).
+                Units in ( mmol/(gT * hr) ).
+
         State Inputs (Attributes Used):
-            self.env_fluxes (pd.DataFrame): Full environmental fluxes DataFrame for all iterations and 
-                runs. Multi-indexed by iteration and run, with columns as unique exchange reaction IDs
-                for the entire community. Size is (n_iterations, n_exchanges). Units are mmol/(gT * hr).
-            self.org_fluxes (pd.DataFrame): Full organism fluxes DataFrame for all iterations and runs. 
-                Multi-indexed by model, iteration, and run, with columns as unique (internal and 
-                exchange) reaction IDs for the entire community. Size is (n_models, n_iterations, 
-                n_runs). Units are mmol/(gT * hr).
-            self.oc_method (str): The method to use for adjusting environmental fluxes in case of over-
-                consumption. Must be either "optim" (optimization method) or "newton" (Newton-Raphson 
-                method).
-            self.oc_rounding (int): The number of decimal places to round the over-consumption values to.
-            self.oc_allow_under (bool): If True, re-runs are triggered only by ratios above 1. If
-                False, a ratio below 1 after a correction also triggers a re-run to push it to 1.
-            self._is_rerun (bool): A flag indicating whether this is a re-run of the flux function due 
-                to previous over-consumption. 
-            self._rerun_count (int): A counter for the number of times the flux function has been re-run 
-                due to over-consumption in the current iteration. Used to prevent infinite recursion and
-                for general simulation verbose outputs - this value is overridden at the start of each 
-                iteration.
-            
-        State Modified (Side Effects):
-            self._is_rerun (bool): Updated to True if over-consumption is detected and the flux function 
-                is re-run with adjusted environmental fluxes.
-            self._rerun_count (int): Incremented by 1 if over-consumption is detected and the flux function 
-                is re-run.
-            self._env_scaling_factors (np.ndarray): Updated scaling factors for the environmental fluxes
-                if over-consumption is detected, to ensure that the next run of the flux function uses
-                adjusted environmental fluxes that match the available metabolites.
-        
+            self.rel_abund (np.ndarray): Relative abundance of each organism. Size=(n_models, 1).
+
+        Returns:
+            tuple[int, float]: A tuple containing:
+                - int: Column index of the capped exchange.
+                - float: The cap X. Units in ( mmol/(gi * hr) ).
+
         Calls:
-            - `self._optim_method_x(iteration, overconsumption_ratio, org_exchange_fluxes, env_current)` 
-            - `self._newton_method_x(iteration, overconsumption_ratio, org_exchange_fluxes, env_current)`
-            - `self._flux_function(iteration)`
-
+            - `_waterfill_cap(demand_per_gram, rel_abund, supply)`
         """
-        # pull iteration info and establish array shapes
-        env_current = self.env_fluxes.loc[iteration, 0][:].to_numpy().reshape(-1, 1)   # (row, col) = (n_ex, 1)     # uptake = positive
-        org_exchange_fluxes = self.org_fluxes.loc[:, iteration, 0][self.env_fluxes.columns].to_numpy().T # (row, col) = (n_ex, n_org) # uptake = negative flux
-
-        overconsumption_ratio = _uptake_ratio(org_exchange_fluxes, env_current)  # (n_ex, 1)
-
-        if self.debug:
-            print("\nenv fluxes (mmol/(gT/hr)):")
-            print(self.env_fluxes.loc[iteration, 0].T)
-            print("\norg fluxes (mmol/(gT/hr)):")
-            print(self.org_fluxes.loc[:, iteration, 0][self.env_fluxes.columns])
-            print("#"*45)
-            print()
-
-        # check if iteration uses more flux than available in environment
-        if not self._is_rerun:
-            self._rerun_count=0
-
-        # initialize lists on first call fro newton method tracking
-        if iteration == 0 and not self._is_rerun:
-            self._x_history = []
-            self._oc_history = []
-            self._rerun_history = []
-            self._iteration_history = []
-            self._ex_over_dict = {ex: {"x_history": [], "oc_history": [], "iteration_history": [], "rerun_history": []} for ex in self.env_fluxes.columns}
-        
-        # re-run flux if overconsumed, adjusting only the over-consumed reactions
-        # rounding avoids numerical issues with X being set to inf or nan
-        max_ratio = overconsumption_ratio.max().round(self.oc_rounding)
-        push_up = not self.oc_allow_under and self._rerun_count != 0 and max_ratio < 1
-        if max_ratio > 1 or push_up:
-            if self.oc_method == "optim":
-                self._optim_method_x(iteration, overconsumption_ratio, org_exchange_fluxes, env_current)
-            if self.oc_method == "newton":
-                self._newton_method_x(iteration, overconsumption_ratio, org_exchange_fluxes, env_current)
-            self._is_rerun = True
-            self._rerun_count += 1
-            self._flux_function(iteration)
-        
-        return
-    
-    def _optim_method_x(self, iteration, overconsumption_ratio, org_exchange_fluxes, env_current):
-        """
-        Finds a universal cap X for each metabolite to balance community consumption with available 
-        media. Handles over-consumption (pull down) and, when `oc_allow_under` is False,
-        under-consumption after a correction (push up).
-
-        Args:
-            iteration (int): The current iteration number for the simulation. Used to index into the 
-                environmental and organism fluxes DataFrames to check for over-consumption of 
-                metabolites.
-            overconsumption_ratio (np.ndarray): An array indicating the over-consumption factor for each
-                environmental metabolite. Values greater than 1 indicate over-consumption, while
-                values less than 1 indicate under-consumption. Maximum value (above 1) indicates there
-                exists a scaling factor for the metabolite to balance consumption with availability.
-            org_exchange_fluxes (np.ndarray): An array of the organism exchange fluxes for the current iteration.
-            env_current (np.ndarray): An array of the environmental fluxes for the current iteration.
-        
-        State Inputs (Attributes Used):
-            self.rel_abund (np.ndarray): An array of the relative abundances of the models in the 
-                community.
-            
-        State Modified (Side Effects):
-            self._env_scaling_factors (np.ndarray): Updated scaling factors for the environmental fluxes.
-        """
-        ex_over = np.argmax(overconsumption_ratio) # index of flux causing over-consumed
-        # Iterate through all metabolites in the media
-
-        # Current total consumption factor (Total_Flux / Media)
+        ex_over = int(np.argmax(overconsumption_ratio))
         oc_factor = overconsumption_ratio[ex_over, 0]
-        
-        if self.verbose: print(self.env_fluxes.columns[ex_over], f"over-consumed by factor of {overconsumption_ratio.max():.12f} (rerun count: {self._rerun_count})")
+        if self.verbose: print(self.env_fluxes.columns[ex_over], f"over-consumed by factor of {oc_factor:.12f} (rerun count: {self._rerun_count})")
 
-        # 1. Gather current individual fluxes (normalized by abundance)
-        # org_exchange_fluxes is total weighted flux (a_i * v_i). We want internal flux v_i.
+        # per-gram demand v_ij = -V_ij / a_i  # uptake = positive, secretion = 0
         rel_abund = self.rel_abund.flatten()
-        v_ij_magnitudes = np.maximum(0.0, -1 * org_exchange_fluxes[ex_over, :] / rel_abund)  # uptake = positive, secretion = 0
+        v_ij_magnitudes = np.maximum(0.0, -1 * org_exchange_fluxes[ex_over, :] / rel_abund)  # (n_org,)
 
         if oc_factor > 1:
             X_opt = _waterfill_cap(v_ij_magnitudes, rel_abund, env_current[ex_over, 0])
@@ -810,15 +961,8 @@ class gifbaObject:
             except (ValueError, RuntimeError):
                 X_opt = high
 
-        # Apply the universal cap
-        # scaling_factor * media = X_opt => scaling = X_opt / media
-        self._env_scaling_factors[:, ex_over] = X_opt / env_current[ex_over, 0]
-        
-        if self.debug:
-            print(f"  X = {X_opt:.6f}")
+        return ex_over, float(X_opt)
 
-        return
-    
     def _newton_method_x(self, iteration, overconsumption_ratio, org_exchange_fluxes, env_current):
         """
         Finds a universal cap X for each metabolite to balance community consumption with available 
@@ -924,16 +1068,14 @@ class gifbaObject:
                 print(f" X_n+1:    {X_n_p_1:>18.14f}")
                 print("^"*45)
 
-            # set new scaling factor for next run 
-            # this is div by env bc gets re-multiplied in set_env
-            self._env_scaling_factors[:, ex_over] = X_n_p_1 / env_current[ex_over, 0]
-
             # store for next run
             self._ex_over_dict[self.env_fluxes.columns[ex_over]]["rerun_history"].append(self._rerun_count)
             self._ex_over_dict[self.env_fluxes.columns[ex_over]]["iteration_history"].append(iteration)
             self._ex_over = ex_over
 
-        return
+            return int(ex_over), float(X_n_p_1)
+
+        return None
     
     def __enter__(self):
         """Context manager entry point."""
