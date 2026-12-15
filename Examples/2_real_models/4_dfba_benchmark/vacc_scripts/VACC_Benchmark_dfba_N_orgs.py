@@ -1,3 +1,14 @@
+"""Benchmark giFBA against clamped-biomass dFBA on random 1-10 member AGORA2 communities (UVM VACC).
+
+Each run is one JSON log, `<output-dir>/<run_id>.json`. A fresh run samples the community
+and dFBA hyperparameters, runs giFBA, then dFBA, checkpointing after each step. A rerun
+keeps a logged run's parameters and models and re-runs giFBA, dFBA or both (see
+`benchmark_checkpoint.py` and the benchmark README):
+
+    python VACC_Benchmark_dfba_N_orgs.py                                    # fresh run
+    python VACC_Benchmark_dfba_N_orgs.py --stage dfba --run-id 7300000_12   # re-run dFBA only
+    python VACC_Benchmark_dfba_N_orgs.py --stage gifba --run-list reruns.txt  # in a SLURM array
+"""
 import os
 import copy
 import json
@@ -11,6 +22,7 @@ import cobra as cb
 from scipy.integrate import solve_ivp
 
 import gifba
+import benchmark_checkpoint as bc
 cobra_config = cb.Configuration()
 cobra_config.solver = "glpk"
 
@@ -20,7 +32,7 @@ agora_dir_base = "/gpfs2/scratch/rdsiegel/agora2_shared"
 # agora_dir_base = "/home/rseag/AGORA2_All_Models"
 EURO_MEDIA_FILE = "/users/r/d/rdsiegel/giFBA/dFBA_runs/euro_diet.tsv"
 # EURO_MEDIA_FILE = "/home/rseag/UVM/M3_Lab/giFBA/Examples/2_real_models/data/euro_diet.tsv"
-output_dir = "Benchmark_N_orgs"
+output_dir = "Benchmark_N_orgs_OCfix_12152026"  # default --output-dir; rerun after the OC fix, rename to "Benchmark_N_orgs" once the old results are retired
 LOG_EVERY_N_CALLS = 500
 OLD_BIOMASS_ID = "EX_biomass(e)"
 COBRA_SOLVER = "glpk"
@@ -34,14 +46,11 @@ KM_LIST = list(np.logspace(-1, 0, 100))    # (mmol) Michaelis-Menten constant
 SOLVER_LIST = ["RK45", "BDF"]
 
 
-array_job_id = os.environ.get("SLURM_ARRAY_JOB_ID")
-task_id = os.environ.get("SLURM_ARRAY_TASK_ID")
-job_id = f"{array_job_id}_{task_id}" if array_job_id else "local_run"
-output_file = os.path.join(output_dir, f"{job_id}.json")
-
-# experimental loc
+# run state, set in main() once the run ID and stage are known
+output_file = None
 experiment_logs = {}
 n_dfba_pfba_calls = 0
+track_dfba_calls = True  # False on a giFBA-only rerun, so the stored dFBA call count is kept
 
 
 def init_logs():
@@ -69,21 +78,38 @@ def init_logs():
         "gifba_fluxes": None,
         "dfba_fluxes": None,
         "gifba_iter_converged": None,
-        "gifba_periodicity": None
+        "gifba_periodicity": None,
+        "min_media": None,
+        "base_env_fluxes": None,
+        "dfba_base_env_fluxes": None,
+        "dfba_stale": False,
+        "gifba_oc_caps": None,
+        "gifba_oc_lifts": None,
+        "gifba_oc_refills": None,
+        "gifba_oc_unresolved": None,
+        "gifba_oc_max_reruns": None,
+        "gifba_oc_log": None,
+        "stage_history": [],
     }
 
 
-def save_checkpoint(status=None):
-    """Saves current state of experiment_logs to JSON."""
-    if status:
-        experiment_logs["status"] = status
-    if status.startswith("dfba"):
-        experiment_logs["dfba_status"] = status
-    experiment_logs["dfba_pfba_calls"] = int(n_dfba_pfba_calls)
+def save_checkpoint(status: str) -> None:
+    """
+    Save the current state of `experiment_logs` to this run's JSON log.
 
-    os.makedirs(output_dir, exist_ok=True)
-    with open(output_file, "w") as f:
-        json.dump(experiment_logs, f, indent=4)
+    Args:
+        status (str): New run status. A "dfba_*" status other than "dfba_stale" is also the
+            dFBA stage's own status (`dfba_status`); "dfba_stale" only marks the run as a
+            whole, so the stored dFBA status survives a giFBA rerun.
+    """
+    experiment_logs["status"] = status
+    if status.startswith("dfba") and status != "dfba_stale":
+        experiment_logs["dfba_status"] = status
+    if track_dfba_calls:
+        experiment_logs["dfba_pfba_calls"] = int(n_dfba_pfba_calls)
+
+    bc.write_log(experiment_logs, output_file)
+    return
 
 
 # Model loading
@@ -115,28 +141,47 @@ def rename_community_biomass(models, old_biomass_id="EX_Bio(e)"):
     return updated_models
 
 
-def load_agora_models(N):
-    selected_models = []
-    selected_models_files = []
+def choose_agora_models(N: int) -> list[str]:
+    """
+    Pick N distinct AGORA2 model files at random.
 
+    Args:
+        N (int): Community size.
+
+    Returns:
+        list[str]: File names under `agora_dir_base`, in model-index order.
+    """
     # List of directory contents to randomly choose from
     model_files = [
         name for name in os.listdir(agora_dir_base)
         if os.path.isfile(os.path.join(agora_dir_base, name))
     ]
 
+    selected_models_files = []
     for _ in range(N):
         model_file = np.random.choice(model_files)
         while model_file in selected_models_files:
             model_file = np.random.choice(model_files) # avoid duplicates - not necessary but nice for diversity
-        model_path = os.path.join(agora_dir_base, model_file)
-        model = cb.io.load_matlab_model(model_path)
+        selected_models_files.append(str(model_file))
+    return selected_models_files
+
+
+def load_agora_models(model_files: list[str]) -> list[cb.Model]:
+    """
+    Load AGORA2 models in the given order.
+
+    Args:
+        model_files (list[str]): File names under `agora_dir_base`, in model-index order.
+
+    Returns:
+        list[cb.Model]: The models, solver set to `COBRA_SOLVER`.
+    """
+    models = []
+    for model_file in model_files:
+        model = cb.io.load_matlab_model(os.path.join(agora_dir_base, model_file))
         model.solver = COBRA_SOLVER
-
-        selected_models.append(model)
-        selected_models_files.append(model_file)
-
-    return selected_models, selected_models_files
+        models.append(model)
+    return models
 
 def load_medium():
     # """Load the Euro-diet medium and key it by AGORA-style exchange IDs."""
@@ -162,7 +207,7 @@ def sample_parameters():
 
 
 # clamped dFBA
-def dsdt(t, S, models, vmax, km, media_keys, community, rel_abund, pbar=None):
+def dsdt(t, S, models, vmax, km, media_keys, base_env, rel_abund, pbar=None):
     global n_dfba_pfba_calls
 
     dsdt_rates = np.zeros(len(S))
@@ -201,9 +246,9 @@ def dsdt(t, S, models, vmax, km, media_keys, community, rel_abund, pbar=None):
             if pbar is not None:
                 pbar.set_postfix_str("growth = 0.000000 (Infeasible)")
 
-    # Add baseline media exchange fluxes (fixed, taken from the giFBA solution)
+    # Add baseline media exchange fluxes (fixed: the base medium giFBA derived, f_0)
     for i, ex_id in enumerate(media_keys):
-        media_flux = community.env_fluxes.loc[0, ex_id]
+        media_flux = base_env[ex_id]
         dsdt_rates[i] += media_flux
 
     if n_dfba_pfba_calls % LOG_EVERY_N_CALLS == 0:
@@ -266,7 +311,7 @@ def benchmark_gifba(renamed_models, medium, rel_abund):
     community = gifba.gifbaObject(renamed_models, [medium, 0.1], rel_abund=rel_abund)
 
     gifba_start_time = time.time()
-    env_flux, org_flux = community.run_gifba(n_iterations=GIFBA_ITERATIONS, method="pfba", v=True)
+    env_flux, org_flux = community.run_gifba(n_iterations=GIFBA_ITERATIONS, method="pfba", verbose=True)
     gifba_end_time = time.time()
 
     gifba_solve_time = gifba_end_time - gifba_start_time
@@ -275,7 +320,7 @@ def benchmark_gifba(renamed_models, medium, rel_abund):
     return community, env_flux, org_flux, gifba_solve_time, gifba_pfba_calls
 
 # run dfba algo.
-def benchmark_dfba(renamed_models, vmax_vals, km_vals, m_keys, y0, community, rel_abund, solver, early_stop_window, early_stop_tol):
+def benchmark_dfba(renamed_models, vmax_vals, km_vals, m_keys, y0, base_env, rel_abund, solver, early_stop_window, early_stop_tol):
     tracker = dFBATracker(t_start=t_start, t_end=t_end, window_size=early_stop_window, tol=early_stop_tol)
 
     def steady_state_event(t, S, *args):
@@ -285,7 +330,7 @@ def benchmark_dfba(renamed_models, vmax_vals, km_vals, m_keys, y0, community, re
     steady_state_event.direction = -1  # trigger only dropping below/to zero
 
     # Deep-copy models so the dFBA phase never mutates the bounds giFBA left behind
-    dfba_args = (copy.deepcopy(renamed_models), vmax_vals, km_vals, m_keys, community, rel_abund, tracker.pbar)
+    dfba_args = (copy.deepcopy(renamed_models), vmax_vals, km_vals, m_keys, base_env, rel_abund, tracker.pbar)
 
     dfba_time_start = time.time()
     sol = solve_ivp(
@@ -302,125 +347,233 @@ def benchmark_dfba(renamed_models, vmax_vals, km_vals, m_keys, y0, community, re
     return sol, dfba_solve_time
 
 
-def main():
-    global n_dfba_pfba_calls
+def run_dfba_stage(renamed_models: list[cb.Model], base_env: dict[str, float]) -> dict:
+    """
+    Run clamped dFBA for this run and evaluate each organism's fluxes at the final time.
+
+    [Flow / Hierarchy]
+    Build the dFBA inputs from the logged parameters: initial concentrations from the base
+        medium `base_env`, per-organism Vmax and Km tables, relative abundances.
+    Call `benchmark_dfba()` to integrate the community ODE.
+    Per model, set Michaelis-Menten uptake bounds at the final concentrations and run pFBA.
+
+    Args:
+        renamed_models (list[cb.Model]): The run's models after `rename_community_biomass()`.
+        base_env (dict[str, float]): Base medium f_0 from giFBA (`base_env_fluxes`), keyed
+            by exchange ID, uptake positive. Units in ( mmol/(gT * hr) ).
+
+    State Inputs (Attributes Used):
+        experiment_logs (dict): Reads `vmax`, `km`, `rel_abund`, `solver_method`,
+            `early_stop_window` and `early_stop_tol`.
+
+    Returns:
+        dict: `dfba_solve_time`, `dfba_pfba_calls`, `dfba_success`, `dfba_message`,
+            `dfba_termination_t` and `dfba_fluxes` (`{reaction: {model_idx: flux}}`).
+
+    Calls:
+        - `benchmark_dfba(...)`
+    """
+    n_models = len(renamed_models)
+    rel_abund = gifba.utils.check_rel_abund(experiment_logs["rel_abund"], n_models)  # (n_models, 1), sums to 1
+
+    m_keys = list(base_env.keys())
+    m_vals = np.array([base_env[k] for k in m_keys])
+
+    # start every metabolite at zero concentration
+    y0 = np.zeros(len(base_env))
+
+    vmax_vals = pd.DataFrame(
+        np.full((n_models, len(m_keys)), experiment_logs["vmax"]),
+        columns=m_keys,
+        index=[str(mdl_idx) for mdl_idx in range(n_models)],
+    )
+    km_vals = pd.DataFrame(
+        np.full((n_models, len(m_keys)), experiment_logs["km"]),
+        columns=m_keys,
+        index=[str(mdl_idx) for mdl_idx in range(n_models)],
+    )
+
+    sol, dfba_solve_time = benchmark_dfba(
+        renamed_models, vmax_vals, km_vals, m_keys, y0, base_env, rel_abund,
+        experiment_logs["solver_method"], experiment_logs["early_stop_window"], experiment_logs["early_stop_tol"]
+    )
+
+    # get final fluxes at last time, one row per model over every community reaction
+    reaction_ids = list(dict.fromkeys(rxn.id for model in renamed_models for rxn in model.reactions))
+    dfba_final_fluxes = pd.DataFrame(0.0, index=range(n_models), columns=reaction_ids)
+    final_conc = sol.y[:, -1]
+    conc_map = dict(zip(m_keys, final_conc))
+    for mdl_idx, model in enumerate(renamed_models):
+        # Update lower bounds based on Michaelis-Menten kinetics
+        for ex_id in m_keys:
+            if ex_id in model.reactions and "bio" not in ex_id:
+                v_max = vmax_vals.loc[str(mdl_idx), ex_id]
+                k_m = km_vals.loc[str(mdl_idx), ex_id]
+                c = conc_map[ex_id]
+
+                # if c < 1e-6:
+                #     c = 0.0  # avoid very small concentrations causing numerical errors
+
+                uptake_limit = (v_max * c) / (k_m + c)  # (mmol/(gi*hr))
+                model.reactions.get_by_id(ex_id).lower_bound = -uptake_limit
+
+        solution = cb.flux_analysis.parsimonious.pfba(model)
+
+        # Add fluxes to the net rate of change (weighted by clamped relative abundance)
+        if solution.status == "optimal":
+            dfba_final_fluxes.loc[mdl_idx, list(solution.fluxes.index)] = solution.fluxes * rel_abund[mdl_idx].item()
+
+        print(f"Model {mdl_idx} final fluxes: {solution.fluxes.to_dict()}")
+
+    return {
+        "dfba_solve_time": float(dfba_solve_time),
+        "dfba_pfba_calls": int(n_dfba_pfba_calls),
+        "dfba_success": bool(sol.success),
+        "dfba_message": str(sol.message),
+        "dfba_termination_t": float(sol.t[-1]) if len(sol.t) > 0 else None,
+        "dfba_fluxes": dfba_final_fluxes.to_dict(),
+    }
+
+
+def main() -> None:
+    """
+    Run one benchmark run, or re-run a stage of a logged one, checkpointing after each step.
+
+    [Flow / Hierarchy]
+    Parse the command line. With no run to resume, start a fresh log under this job's ID;
+        otherwise load `<source-dir>/<run_id>.json` and back up any log it will overwrite.
+    Append this job to the log's `stage_history` and stop early if gifba predates the OC fix.
+    Fresh run: sample parameters, choose models and load the medium.
+    Load the run's models in their logged order.
+    giFBA stage ("all" or "gifba"): run giFBA and log its fluxes, base medium `f_0` and
+        overconsumption corrections.
+    dFBA stage ("all" or "dfba"): run dFBA from the logged base medium and log its fluxes.
+    giFBA-only rerun: keep the stored dFBA result if it used the same base medium, else mark
+        the run "dfba_stale" so the analysis drops it until dFBA is re-run.
+
+    Calls:
+        - `bc.parse_args(output_dir, __doc__)`, `bc.select_run_id(args)`
+        - `sample_parameters()`, `choose_agora_models(N)`, `load_medium()`
+        - `load_agora_models(model_files)`, `rename_community_biomass(models, old_biomass_id)`
+        - `benchmark_gifba(renamed_models, medium, rel_abund)`
+        - `run_dfba_stage(renamed_models, base_env)`
+        - `save_checkpoint(status)`
+    """
+    global experiment_logs, output_file, n_dfba_pfba_calls, track_dfba_calls
+
+    args = bc.parse_args(output_dir, __doc__)
+    log = bc.setup_logging()
+    run_id = bc.select_run_id(args)
+    fresh_run = run_id is None
+    do_gifba = args.stage in ("all", "gifba")
+    do_dfba = args.stage in ("all", "dfba")
     n_dfba_pfba_calls = 0
-    init_logs()
+    track_dfba_calls = do_dfba
+
+    # start a fresh log, or reload the run being resumed
+    if fresh_run:
+        run_id = bc.new_job_id()
+        init_logs()
+    else:
+        experiment_logs = bc.load_run_log(args.source_dir, run_id)
+        experiment_logs["error"] = None
+        experiment_logs.pop("traceback", None)
+    output_file = os.path.join(args.output_dir, f"{run_id}.json")
+    backup = bc.backup_run_log(args.output_dir, run_id)
+    if backup is not None:
+        log.info("backed up the previous log to %s", backup)
+    stage_entry = bc.start_stage(experiment_logs, args.stage, bc.new_job_id())
+    log.info("run %s: stage=%s, writing %s", run_id, args.stage, output_file)
 
     try:
-        EARLY_STOP_WINDOW_SIZE = 20
-        EARLY_STOP_TOL = 1e-7
-        N, REL_ABUND, V_MAX_ALL, K_M_ALL, SOLVER = sample_parameters()
-        experiment_logs.update(N_models=N, 
-                               rel_abund=list(REL_ABUND),
-                               vmax=V_MAX_ALL, 
-                               km=K_M_ALL, 
-                               solver_method=SOLVER, 
-                               early_stop_window=EARLY_STOP_WINDOW_SIZE, 
-                               early_stop_tol=EARLY_STOP_TOL)
-        save_checkpoint(status="params_sampled")
+        bc.check_gifba_has_oc_fix(gifba.gifbaObject)
 
+        # fresh run: sample parameters, choose models and load the medium
+        if fresh_run:
+            EARLY_STOP_WINDOW_SIZE = 20
+            EARLY_STOP_TOL = 1e-7
+            N, REL_ABUND, V_MAX_ALL, K_M_ALL, SOLVER = sample_parameters()
+            experiment_logs.update(N_models=N,
+                                   rel_abund=[float(x) for x in REL_ABUND],
+                                   vmax=V_MAX_ALL,
+                                   km=K_M_ALL,
+                                   solver_method=SOLVER,
+                                   early_stop_window=EARLY_STOP_WINDOW_SIZE,
+                                   early_stop_tol=EARLY_STOP_TOL)
+            experiment_logs["model_names"] = choose_agora_models(N)
+            experiment_logs["media"] = load_medium()
+            save_checkpoint(status="params_sampled")
 
-        # AGORA model selection and loading
-        selected_models, selected_models_files = load_agora_models(N)
+        # AGORA model loading, in the logged order
+        selected_models = load_agora_models(experiment_logs["model_names"])
         renamed_models = rename_community_biomass(selected_models, old_biomass_id=OLD_BIOMASS_ID)
-
-        N_rxns = sum(len(model.reactions) for model in renamed_models)
-        N_mets = sum(len(model.metabolites) for model in renamed_models)
-
         experiment_logs.update(
-            model_names=selected_models_files,
-            sum_N_rxns=int(N_rxns),
-            sum_N_mets=int(N_mets),
+            sum_N_rxns=int(sum(len(model.reactions) for model in renamed_models)),
+            sum_N_mets=int(sum(len(model.metabolites) for model in renamed_models)),
         )
         save_checkpoint(status="models_loaded")
 
         # giFBA
-        medium = load_medium()
-        experiment_logs["media"] = medium
-
-        community, env_flux, org_flux, gifba_solve_time, gifba_pfba_calls = benchmark_gifba(
-            renamed_models, medium, REL_ABUND
-        )
-        gifba_iter_converged = community.iter_converged
-        gifba_periodicity = community.periodicity
-        
-        experiment_logs.update(
-            gifba_solve_time=float(gifba_solve_time),
-            gifba_pfba_calls=int(gifba_pfba_calls),
-            gifba_iter_converged=gifba_iter_converged,
-            gifba_periodicity=gifba_periodicity
-        )
-        save_checkpoint(status="gifba_complete")
+        if do_gifba:
+            log.info("giFBA: start (%d models)", len(renamed_models))
+            community, env_flux, org_flux, gifba_solve_time, gifba_pfba_calls = benchmark_gifba(
+                renamed_models, experiment_logs["media"], experiment_logs["rel_abund"]
+            )
+            experiment_logs.update(
+                gifba_solve_time=float(gifba_solve_time),
+                gifba_pfba_calls=int(gifba_pfba_calls),
+                gifba_iter_converged=community.iter_converged,
+                gifba_periodicity=community.periodicity,
+                gifba_fluxes=org_flux.to_dict(),
+                # the derived minimal medium and f_0 over every exchange; dFBA starts from f_0
+                min_media=dict(community.media),
+                base_env_fluxes=community.env_fluxes.loc[0, :].to_dict(),
+                **bc.summarize_oc(community),
+            )
+            save_checkpoint(status="gifba_complete")
+            log.info(
+                "giFBA: done in %.1f s, %d pFBA calls, converged at %s, %d OC corrections, %d unresolved",
+                gifba_solve_time, gifba_pfba_calls, community.iter_converged,
+                len(community.oc_log), len(community.oc_unresolved),
+            )
 
         # Clamped dFBA
-        rel_abund = community.rel_abund.copy()
+        if do_dfba:
+            base_env = experiment_logs.get("base_env_fluxes")
+            if base_env is None:
+                raise RuntimeError(
+                    f"Run {run_id} has no base_env_fluxes; run --stage gifba (or all) before --stage dfba."
+                )
+            experiment_logs.update(dfba_base_env_fluxes=base_env, dfba_stale=False)
+            save_checkpoint(status="dfba_started")
+            log.info("dFBA: start (%s)", experiment_logs["solver_method"])
+            experiment_logs.update(run_dfba_stage(renamed_models, base_env))
+            final_status = "dfba_complete"
+            log.info("dFBA: done in %.1f s, %d pFBA calls",
+                     experiment_logs["dfba_solve_time"], experiment_logs["dfba_pfba_calls"])
 
-        substrate_0 = community.env_fluxes.loc[0, :].to_dict()
-        m_keys = list(substrate_0.keys())
-        m_vals = np.array([substrate_0[k] for k in m_keys])
+        # giFBA-only rerun: the stored dFBA result still pairs only if f_0 did not move
+        else:
+            dfba_base = experiment_logs.get("dfba_base_env_fluxes")
+            if dfba_base is None:
+                final_status = "gifba_complete"
+            elif bc.same_base_media(dfba_base, experiment_logs["base_env_fluxes"]):
+                experiment_logs["dfba_stale"] = False
+                final_status = experiment_logs["dfba_status"]
+            else:
+                experiment_logs["dfba_stale"] = True
+                final_status = "dfba_stale"
+                log.warning("giFBA derived a different base medium than the stored dFBA used; "
+                            "re-run this run with --stage dfba.")
 
-        # get initial concentrations from the media fluxes
-        y0 = np.zeros(len(substrate_0))
-
-        vmax_vals = pd.DataFrame(
-            np.full((len(renamed_models), len(m_keys)), V_MAX_ALL),
-            columns=m_keys,
-            index=[str(mdl_idx) for mdl_idx in range(len(renamed_models))],
-        )
-        km_vals = pd.DataFrame(
-            np.full((len(renamed_models), len(m_keys)), K_M_ALL),
-            columns=m_keys,
-            index=[str(mdl_idx) for mdl_idx in range(len(renamed_models))],
-        )
-
-        sol, dfba_solve_time = benchmark_dfba(
-            renamed_models, vmax_vals, km_vals, m_keys, y0, community, rel_abund, SOLVER, EARLY_STOP_WINDOW_SIZE, EARLY_STOP_TOL
-        )
-        
-        # get final fluxes at last time
-        dfba_final_fluxes = org_flux.copy(deep=True)
-        dfba_final_fluxes.iloc[:] = 0.0 # reset to zero
-        final_conc = sol.y[:, -1]
-        conc_map = dict(zip(m_keys, final_conc))
-        for mdl_idx, model in enumerate(renamed_models):
-            # Update lower bounds based on Michaelis-Menten kinetics
-            for ex_id in m_keys:
-                if ex_id in model.reactions and "bio" not in ex_id:
-                    v_max = vmax_vals.loc[str(mdl_idx), ex_id]
-                    k_m = km_vals.loc[str(mdl_idx), ex_id]
-                    c = conc_map[ex_id]
-
-                    # if c < 1e-6:
-                    #     c = 0.0  # avoid very small concentrations causing numerical errors
-
-                    uptake_limit = (v_max * c) / (k_m + c)  # (mmol/(gi*hr))
-                    model.reactions.get_by_id(ex_id).lower_bound = -uptake_limit
-
-            solution = cb.flux_analysis.parsimonious.pfba(model)
-    
-            # Add fluxes to the net rate of change (weighted by clamped relative abundance)
-            if solution.status == "optimal":
-                dfba_final_fluxes.loc[mdl_idx, list(solution.fluxes.index)] = solution.fluxes * rel_abund[mdl_idx].item()
-
-            print(f"Model {mdl_idx} final fluxes: {solution.fluxes.to_dict()}")
-
-        experiment_logs.update(
-            dfba_solve_time=float(dfba_solve_time),
-            dfba_pfba_calls=int(n_dfba_pfba_calls),
-            dfba_success=bool(sol.success),
-            dfba_message=str(sol.message),
-            dfba_termination_t=float(sol.t[-1]) if len(sol.t) > 0 else None,
-            gifba_fluxes=org_flux.to_dict(),
-            dfba_fluxes=dfba_final_fluxes.to_dict(),
-        )
-        save_checkpoint(status="dfba_complete")
-
-
+        bc.finish_stage(stage_entry, final_status)
+        save_checkpoint(status=final_status)
+        log.info("run %s: %s", run_id, final_status)
 
     except Exception as exc:
         experiment_logs["error"] = f"{type(exc).__name__}: {exc}"
         experiment_logs["traceback"] = traceback.format_exc()
+        bc.finish_stage(stage_entry, "failed")
         save_checkpoint(status="failed")
         raise
 

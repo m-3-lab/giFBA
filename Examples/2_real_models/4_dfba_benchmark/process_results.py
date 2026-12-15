@@ -30,8 +30,13 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 RAW_DATA_DIR = DATA_DIR / "raw"
 
-NESTED_COLS = ["rel_abund_list", "media"]
-DROPPED_COLS = ["gifba_fluxes", "dfba_fluxes", "error", "status", "dfba_success", "dfba_message"]
+NESTED_COLS = ["rel_abund_list", "media", "min_media", "gifba_oc_unresolved", "stage_history"]
+# The OC correction log and the base media over every exchange stay in the raw JSON only;
+# they are too long for the CSV.
+DROPPED_COLS = [
+    "gifba_fluxes", "dfba_fluxes", "error", "status", "dfba_success", "dfba_message",
+    "gifba_oc_log", "base_env_fluxes", "dfba_base_env_fluxes",
+]
 
 
 def add_rel_abund_columns(df: pd.DataFrame, config_name: str) -> pd.DataFrame:
@@ -94,6 +99,10 @@ def process_experiment(config: bau.ExperimentConfig) -> None:
         config: Experiment preset to process.
     """
     results_dir = RAW_DATA_DIR / config.results_dir
+    if not results_dir.is_dir():
+        # presets can be registered before their cluster run has been copied back
+        print(f"[{config.name}] skipped: {results_dir} not found (unzip its archive first)")
+        return
     df = bau.load_and_filter_results(results_dir, config.max_time_s)
     
     print(f"[{config.name}] loaded {len(df)} runs from {results_dir}")
@@ -106,7 +115,8 @@ def process_experiment(config: bau.ExperimentConfig) -> None:
     eq_df["MAE"] = (eq_df["Abs_Diff_Sum"] / eq_df["N_rxns"]).astype(float)
     eq_df["RPE"] = (eq_df["Sum_Rel_Error"] / eq_df["N_rxns"]).astype(float)
 
-    hyperparams_df = df.drop(columns=DROPPED_COLS).sort_index().join(eq_df)
+    # older experiments lack the OC fields, so drop only the columns this one has
+    hyperparams_df = df.drop(columns=bau.present(DROPPED_COLS, df)).sort_index().join(eq_df)
     hyperparams_df["RPE_abs"] = hyperparams_df["RPE"].abs()
     for col in bau.present(NESTED_COLS, hyperparams_df):
         hyperparams_df[col] = hyperparams_df[col].map(json.dumps)

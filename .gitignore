@@ -21,6 +21,8 @@ Examples/2_real_models/4_dfba_benchmark/data/raw/Benchmark_AH_BI/
 Examples/2_real_models/4_dfba_benchmark/data/raw/Benchmark_N_orgs/
 Examples/2_real_models/4_dfba_benchmark/data/raw/Benchmark_AH_BI_vary_ra/
 Examples/2_real_models/4_dfba_benchmark/data/raw/Benchmark_N_orgs_12092026/
+Examples/2_real_models/4_dfba_benchmark/data/raw/Benchmark_AH_BI_OCfix_12152026/
+Examples/2_real_models/4_dfba_benchmark/data/raw/Benchmark_N_orgs_OCfix_12152026/
 
 package/gifba.egg-info
 

@@ -137,7 +137,15 @@ PRESETS: dict[str, ExperimentConfig] = {
     ),
     "N_orgs_12092026": ExperimentConfig(
         name="N_orgs_12092026", results_dir="Benchmark_N_orgs_12092026", binning=DEFAULT_BINNING
-    )
+    ),
+    # Temporary: reruns after the overconsumption fix and the new find_min_medium. Once they
+    # replace the "AH_BI"/"N_orgs" results, move the data there and drop these two entries.
+    "AH_BI_OCfix_12152026": ExperimentConfig(
+        name="AH_BI_OCfix_12152026", results_dir="Benchmark_AH_BI_OCfix_12152026", binning=DEFAULT_BINNING
+    ),
+    "N_orgs_OCfix_12152026": ExperimentConfig(
+        name="N_orgs_OCfix_12152026", results_dir="Benchmark_N_orgs_OCfix_12152026", binning=DEFAULT_BINNING
+    ),
 }
 
 #: Columns kept on the giFBA side of the efficiency comparison.
@@ -337,12 +345,12 @@ def compute_rel_abund_metrics(rel_abund: pd.Series, config_name: str) -> pd.Seri
         Per-run dominant abundance fraction; NaN where `rel_abund` is not a
         non-empty list.
     """
-    if config_name == "AH_BI":
+    if config_name.startswith("AH_BI"):
         col_name = "rel_abund_org_0"
         return col_name, rel_abund.apply(lambda x: x[0] if isinstance(x, list) and len(x) > 0 else np.nan)
     else:
         if not config_name.startswith("N_orgs"):
-            raise ValueError(f"Unknown config_name {config_name!r}; expected 'AH_BI' or an 'N_orgs*' preset.")
+            raise ValueError(f"Unknown config_name {config_name!r}; expected an 'AH_BI*' or 'N_orgs*' preset.")
         col_names = ["min_rel_abund", "max_rel_abund", "mean_rel_abund", "std_rel_abund"]
         rel_abund_df = pd.DataFrame(rel_abund.tolist(), index=rel_abund.index)
         return col_names, rel_abund_df.agg(["min", "max", "mean", "std"], axis=1)

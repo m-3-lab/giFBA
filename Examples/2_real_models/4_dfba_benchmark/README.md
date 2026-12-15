@@ -16,4 +16,4 @@ python process_results.py                  # every experiment
 python process_results.py --config AH_BI   # one experiment
 ```
 
-The scripts in `vacc_scripts/` ran on the UVM VACC and write to a relative `Benchmark_*` folder on the cluster, so their paths are not tied to this layout.
+The scripts in `vacc_scripts/` ran on the UVM VACC and write to a relative `Benchmark_*` folder on the cluster, so their paths are not tied to this layout. They checkpoint each run and can re-run only giFBA or only dFBA for chosen runs; see "Running on the VACC" in the docs page above and the header of `vacc_scripts/VACC_Benchmark.sbatch`.
