@@ -177,37 +177,50 @@ def run_gifba(
 
 def run_micom(
     members: pd.DataFrame, sample_id: str, rank: str, medium: dict[str, float],
-    work_dir: Path, args: argparse.Namespace,
+    args: argparse.Namespace,
 ) -> tuple[dict, pd.DataFrame]:
     """Simulate one culture with MICOM's cooperative tradeoff, as in the MICOM paper.
+
+    Runs the same steps as `micom.workflows.build` followed by `micom.workflows.grow`,
+    but keeps the community in memory: the workflows pickle every community to disk,
+    which can exceed the cluster's disk quota for large merged models.
 
     Args:
         members: The culture's members after the abundance cutoff.
         sample_id: Culture ID.
         rank: `species` or `genus`.
         medium: giFBA media, converted here to MICOM's `EX_<met>_m` form.
-        work_dir: Folder for the built community model of this task.
         args: Parsed command-line arguments (tradeoff, strategy and solver).
 
     Returns:
         `(row, growth)`: the SCFA fields of the result row, and one growth row per member.
     """
-    from micom.workflows import build, grow
+    import importlib
 
-    taxonomy = members.assign(sample_id=sample_id)
+    from micom import Community
+
+    # `micom.workflows.grow` the attribute is the function; the module is needed here
+    micom_grow = importlib.import_module("micom.workflows.grow")
+
+    community = Community(
+        members.assign(sample_id=sample_id), model_db=str(DATA_DIR / f"models_{rank}"),
+        id=sample_id, rel_threshold=args.cutoff, solver=args.micom_solver, progress=False,
+    )
     micom_medium = pd.DataFrame({
         "reaction": ["EX_" + micom_metabolite(ex) for ex in medium],
         "flux": np.abs(list(medium.values())),
     })
-    manifest = build(
-        taxonomy, str(DATA_DIR / f"models_{rank}"), str(work_dir), cutoff=args.cutoff,
-        solver=args.micom_solver, threads=1,
-    )
-    results = grow(
-        manifest, str(work_dir), micom_medium, tradeoff=args.tradeoff, threads=1,
-        strategy=args.micom_strategy,
-    )
-    (work_dir / f"{sample_id}.pickle").unlink(missing_ok=True)
+    # grow() loads each community with load_pickle(path); hand it the in-memory one instead
+    manifest = pd.DataFrame({"sample_id": [sample_id], "file": [sample_id]})
+    load_pickle = micom_grow.load_pickle
+    micom_grow.load_pickle = lambda _: community
+    try:
+        results = micom_grow.grow(
+            manifest, "", micom_medium, tradeoff=args.tradeoff, threads=1,
+            strategy=args.micom_strategy,
+        )
+    finally:
+        micom_grow.load_pickle = load_pickle
 
     ex = results.exchanges
     ex = ex[ex["taxon"] != "medium"]
@@ -264,8 +277,6 @@ def parse_args() -> argparse.Namespace:
                    help="only the 1577 cultures in the MICOM paper's analysis")
     p.add_argument("--cutoff", type=float, default=0.001,
                    help="drop members below this relative abundance (default 0.001)")
-    p.add_argument("--work-dir", type=Path, default=EXPERIMENT_DIR / "work",
-                   help="scratch folder for MICOM community models")
     p.add_argument("--out-dir", type=Path, default=RESULTS_DIR)
     # giFBA
     p.add_argument("--gifba-iterations", type=int, default=100)
@@ -295,7 +306,11 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     result_path = out_dir / f"task_{args.task_id:04d}.csv"
     growth_path = out_dir / f"task_{args.task_id:04d}_growth.csv"
-    done = set(pd.read_csv(result_path)["sample_id"]) if result_path.exists() else set()
+    # cultures that errored are retried; compare_results.py keeps each culture's last row
+    done = set()
+    if result_path.exists():
+        previous = pd.read_csv(result_path)
+        done = set(previous.loc[previous["status"] == "ok", "sample_id"])
     todo = [s for s in samples if s not in done]
     print(f"{args.method} {args.rank} task {args.task_id}/{args.n_tasks}: "
           f"{len(samples)} cultures, {len(samples) - len(todo)} already done")
@@ -309,9 +324,6 @@ def main() -> None:
     medium = load_medium()
     cache = ModelCache(args.rank, args.gifba_solver)
     check_growth(args.rank, taxa, cache, medium)
-    work_dir = args.work_dir / f"{args.method}_{args.rank}" / f"task_{args.task_id:04d}"
-    if args.method == "micom":
-        work_dir.mkdir(parents=True, exist_ok=True)
 
     by_sample = dict(tuple(communities.groupby("sample_id")))
     for n, sample_id in enumerate(todo, start=1):
@@ -326,7 +338,7 @@ def main() -> None:
             if args.method == "gifba":
                 result, growth = run_gifba(members, args.rank, cache, medium, args)
             else:
-                result, growth = run_micom(members, sample_id, args.rank, medium, work_dir, args)
+                result, growth = run_micom(members, sample_id, args.rank, medium, args)
             row.update(result)
         except Exception as err:
             row["status"] = "error"

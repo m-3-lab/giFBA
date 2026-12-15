@@ -50,6 +50,25 @@ def test_find_min_medium_matches_community_path(toy_models) -> None:
     )
 
 
+def test_medium_shortfall_tops_up_short_model(toy_models) -> None:
+    models, _ = toy_models("1_1_single")
+    model = models[0]
+    with model:
+        model.medium = {"EX_A(e)": 1000}
+        full_growth = model.slim_optimize()
+    target = 0.5 * full_growth
+    before = _model_state(model)
+
+    extra = utils._medium_shortfall(model, {"EX_A(e)": 0.0}, target, 1000.0)
+
+    assert set(extra) == {"EX_A(e)"} and extra["EX_A(e)"] > 0
+    with model:
+        model.medium = extra
+        assert model.slim_optimize() == pytest.approx(target)
+    assert utils._medium_shortfall(model, extra, target, 1000.0) == {}
+    assert _model_state(model) == before
+
+
 def test_find_min_medium_needs_models() -> None:
     with pytest.raises(ValueError):
         utils.find_min_medium()

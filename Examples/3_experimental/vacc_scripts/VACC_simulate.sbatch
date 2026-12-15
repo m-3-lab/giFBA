@@ -19,10 +19,7 @@ conda activate M3
 
 : "${METHOD:?set METHOD=gifba or micom}"
 : "${RANK:?set RANK=species or genus}"
-WORK_DIR="${WORK_DIR:-/gpfs2/scratch/${USER}/gifba_invitro_work}"
-
 python VACC_simulate.py \
     --method "${METHOD}" \
     --rank "${RANK}" \
-    --work-dir "${WORK_DIR}" \
     ${EXTRA_ARGS:-}

@@ -8,11 +8,11 @@ Data for the experimental validation of in vitro cultures comes from [Clark et. 
 
 
 
-## Media COmposition
+## Media Composition
 
 Media composition is described in [Clark et. al. (2021)](https://github.com/RyanLincolnClark/DesignSyntheticGutMicrobiomeAssemblyFunction/tree/main), but the files used is referenced from the [MICOM experimental Validation Paper Code](https://github.com/Gibbons-Lab/scfa_predictions/tree/main) under `media/DM38.csv`. 
 
-Almost all GEMs for the 25 listed bacteria do not grow on this media. The union of minimal media (flux bounds replaced by the maximum) is used, as calculated by the giFBA minimal media. The `generate_min_med.ipynb` generates a minimal media that is sufficient for all 25 microbes to grow to at least `0.1 mmol/(g_i * hr)`. This media will be used for every community simulation regardless of MCMM technique used. 
+Almost all GEMs for the 25 listed bacteria do not grow on this media. The union of minimal media (flux bounds replaced by the maximum) is used, as calculated by the giFBA minimal media. The `generate_min_med.ipynb` generates a minimal media that is sufficient for all 25 microbes to grow to at least `0.3 mmol/(g_i * hr)`. This media will be used for every community simulation regardless of MCMM technique used. 
 
 ## Modeling Techniques Comparison
 
@@ -37,7 +37,7 @@ Each comparison will compare predictions from MICOM and giFBA. Accuracy will be 
 `vacc_scripts/VACC_simulate.py` simulates every culture with giFBA or MICOM at the species or genus rank. Both methods use the merged models in `data/models_<rank>/`, `DM38_min_medium.csv`, and the MICOM paper's 0.001 abundance cutoff. MICOM uses the paper's settings (tradeoff 0.7, default `minimal imports` strategy); giFBA runs pFBA with the relaxation solver for up to 100 iterations. Each culture yields acetate, butyrate, lactate and succinate rates per gram of community biomass: `production` (secretion summed over members, same as `micom.measures.production_rates`) and `net`.
 
 1. Copy all of `data/` to the same place in the VACC clone (it is not version controlled): the community and measurement CSVs, `DM38_min_medium.csv`, and `models_species/` and `models_genus/`.
-2. From `vacc_scripts/`, submit all four runs as 100-task arrays: `bash submit_all.sh 100`. MICOM's per-culture community models go to `/gpfs2/scratch/$USER/gifba_invitro_work` (override with `WORK_DIR`).
+2. From `vacc_scripts/`, submit all four runs as 100-task arrays: `bash submit_all.sh 100`. MICOM communities are built and solved in memory, so nothing is written besides the result CSVs.
 3. Each task appends to `results/<method>_<rank>/task_NNNN.csv` (plus `_growth.csv` with member growth rates) as it goes. Rerunning `submit_all.sh` skips finished cultures, so it also resumes tasks that hit the time limit.
 4. Once the runs are done, `python compare_results.py` writes `results/predictions.csv` and `results/summary_stats.csv` with Pearson r, r² and Spearman ρ against measured mM/OD, split into low (1-5) and high (10+) richness like Figure 2. Add `--paper-only` to score only the MICOM paper's 1577 cultures.
 

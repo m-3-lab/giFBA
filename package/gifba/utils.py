@@ -86,7 +86,9 @@ def find_min_medium(
     The MILP minimises how many components are added, not how much of each is taken up:
     uptakes of added components are whatever the solver returned and can reach the 1000
     cap. Imports smaller than roughly the solver's integrality tolerance times 1000 may
-    go uncounted as components (see `cobra.medium.minimal_medium`).
+    go uncounted (see `cobra.medium.minimal_medium`), so each model is checked on the
+    final medium and any model still short of `min_growth` gets the smallest extra
+    uptakes that close the gap.
 
     Pass either a `community` or explicit `models`/`base_media`/`min_growth`.
 
@@ -155,7 +157,59 @@ def find_min_medium(
     requirements.append(pd.Series(base_media, dtype=float))
 
     max_requirement = pd.concat(requirements, axis=1).fillna(0.0).max(axis=1)
-    return (-max_requirement.clip(upper=open_bound)).to_dict()
+    medium = max_requirement.clip(upper=open_bound).to_dict()
+
+    # The MILP can miss imports below its detection limit (integrality tolerance times
+    # the 1000 bound, ~0.01 for Gurobi), leaving a model just short of min_growth.
+    for model in models:
+        for rxn_id, extra in _medium_shortfall(model, medium, min_growth, open_bound).items():
+            medium[rxn_id] = min(medium.get(rxn_id, 0.0) + extra, open_bound)
+    return {rxn_id: -uptake for rxn_id, uptake in medium.items()}
+
+
+def _medium_shortfall(
+    model: cb.Model, medium: dict[str, float], min_growth: float, open_bound: float
+) -> dict[str, float]:
+    """Find the smallest extra uptakes that let `model` reach `min_growth` on `medium`.
+
+    Solves an LP over the model's exchanges: uptake beyond `medium` is allowed up to
+    `open_bound` but penalized, and the total penalty is minimized with growth fixed at
+    `min_growth` or more.
+
+    Args:
+        model: Model to check. It is not modified.
+        medium: Exchange IDs to uptake amounts (positive).
+        min_growth: Growth the model must reach.
+        open_bound: Upper limit on any uptake.
+
+    Returns:
+        Exchange IDs to the extra uptake needed. Empty if the model already reaches
+        `min_growth`, or if no amount of extra uptake gets it there.
+    """
+    with model:
+        model.medium = {ex: u for ex, u in medium.items() if ex in model.reactions and u > 0}
+        if model.slim_optimize(error_value=0.0) >= min_growth * (1 - 1e-6):
+            return {}
+
+        biomass = list(linear_reaction_coefficients(model))
+        for rxn in biomass:
+            rxn.lower_bound = max(rxn.lower_bound, min_growth)
+        slacks = {}
+        for ex in model.exchanges:
+            if ex in biomass:
+                continue
+            ex.lower_bound = -open_bound
+            slack = model.problem.Variable(f"shortfall_{ex.id}", lb=0)
+            # an exchange imports through its reverse variable
+            limit = model.problem.Constraint(
+                ex.reverse_variable - slack, ub=medium.get(ex.id, 0.0), name=f"limit_{ex.id}"
+            )
+            model.add_cons_vars([slack, limit])
+            slacks[ex.id] = slack
+        model.objective = model.problem.Objective(sum(slacks.values()), direction="min")
+        if np.isnan(model.slim_optimize()):
+            return {}
+        return {ex_id: v.primal for ex_id, v in slacks.items() if v.primal > 1e-9}
 
 
 def check_rel_abund(rel_abund, n_models):
