@@ -11,6 +11,37 @@ from .config import GROWTH_MIN_OBJ, ROUND
 from .summary import CommunitySummary
 
 
+def _waterfill_cap(demand_per_gram: np.ndarray, rel_abund: np.ndarray, supply: float) -> float:
+    """Find the shared per-gram cap that splits a metabolite's supply across organisms.
+
+    Solves `sum_i a_i * min(X, u_i) = supply` for X, so organisms that want less than X
+    keep their demand and the rest share what is left equally per gram.
+
+    Args:
+        demand_per_gram (np.ndarray): Per-gram uptake demand u_i of each organism, shape
+            `(n_models,)`. Uptake is positive; negative entries (secretion) count as zero
+            demand.
+        rel_abund (np.ndarray): Relative abundance a_i of each organism, shape `(n_models,)`.
+        supply (float): Amount of the metabolite available in the environment
+            (mmol/(gT * hr)), positive.
+
+    Returns:
+        float: The cap X. Equals `max(u)` when the supply covers the whole demand.
+    """
+    demand = np.maximum(0.0, np.asarray(demand_per_gram, dtype=float).flatten())
+    abund = np.asarray(rel_abund, dtype=float).flatten()
+    max_demand = float(demand.max())
+    if supply >= float(np.sum(abund * demand)):
+        return max_demand
+
+    def residual(cap: float) -> float:
+        return float(np.sum(abund * np.minimum(cap, demand))) - supply
+
+    # residual(0) = -supply < 0 and residual(max u) > 0, so [0, max u] always brackets the root.
+    return float(root_scalar(residual, bracket=[0.0, max_demand], method="brentq").root)
+
+
+
 class gifbaObject:
     """A microbial community simulated with greedy interaction FBA.
 
@@ -744,37 +775,24 @@ class gifbaObject:
         rel_abund = self.rel_abund.flatten()
         v_ij_magnitudes = np.maximum(0.0, -1 * org_exchange_fluxes[ex_over, :] / rel_abund)  # uptake = positive, secretion = 0
 
-        # 2. Define the community response function
-        def residual(X):
-            # Total = sum( abundance * min(Cap, Individual_Flux) )
-            total_flux = np.sum(rel_abund * np.minimum( X, v_ij_magnitudes ))
-            return total_flux - self.env_fluxes.loc[(iteration, 0), self.env_fluxes.columns[ex_over]] # residual = total_flux - media_flux (want to find X where residual = 0)
-
-        # 3. Determine Search Brackets
-        current_max_v = np.max(v_ij_magnitudes)
-        
         if oc_factor > 1:
-            # Overconsumption: Root is between 0 and current max
-            low, high = 0, current_max_v
+            X_opt = _waterfill_cap(v_ij_magnitudes, rel_abund, env_current[ex_over, 0])
         else:
-            # Underconsumption: Try to find a cap X > current flux to push uptake
-            low = current_max_v
-            high = current_max_v * 2
-            
-        
-            # Expand 'high' until we find a bracket for underconsumption
+            # Underconsumption push-up (oc_allow_under=False): search above the current max flux
+            def residual(X):
+                total_flux = np.sum(rel_abund * np.minimum(X, v_ij_magnitudes))
+                return total_flux - env_current[ex_over, 0]
+
+            low = np.max(v_ij_magnitudes)
+            high = low * 2
             while residual(high) < 0 and high < 1e6:
                 high *= 2
+            try:
+                X_opt = root_scalar(residual, bracket=[low, high], method='brentq').root
+            except (ValueError, RuntimeError):
+                X_opt = high
 
-        # 4. Solve for the optimal cap X
-        try:
-            solution = root_scalar(residual, bracket=[low, high], method='brentq')
-            X_opt = solution.root
-        except (ValueError, RuntimeError):
-            # Fallback to current best if root finding fails
-            X_opt = high if oc_factor < 1 else low
-
-        # 5. Apply the universal cap
+        # Apply the universal cap
         # scaling_factor * media = X_opt => scaling = X_opt / media
         self._env_scaling_factors[:, ex_over] = X_opt / env_current[ex_over, 0]
         
