@@ -742,7 +742,7 @@ class gifbaObject:
         # 1. Gather current individual fluxes (normalized by abundance)
         # org_exchange_fluxes is total weighted flux (a_i * v_i). We want internal flux v_i.
         rel_abund = self.rel_abund.flatten()
-        v_ij_magnitudes = max(0, -1 * org_exchange_fluxes[ex_over, :] / rel_abund)  # uptake = positive, secretion = 0
+        v_ij_magnitudes = np.maximum(0.0, -1 * org_exchange_fluxes[ex_over, :] / rel_abund)  # uptake = positive, secretion = 0
 
         # 2. Define the community response function
         def residual(X):
