@@ -200,31 +200,10 @@ def test_consumption_never_exceeds_media(run_toy, case):
         )
 
 
-@pytest.mark.parametrize("case", TOY_CASES)
-def test_push_up_mode_matches_golden(run_toy, case):
-    """oc_allow_under=False (push underconsumption back to 1) reproduces the golden runs."""
-    expected_iter, expected_period, expected_sims, expected_objectives = GOLDEN_RUNS[case]
-    community, env_final, org_final = run_toy(case, oc_allow_under=False)
-
-    assert community.iter_converged == expected_iter
-    assert community.periodicity == expected_period
-    assert community.simulation_count == expected_sims
-    assert objectives_of(community, org_final) == pytest.approx(expected_objectives, abs=TOL)
-    assert env_final.to_dict() == pytest.approx(GOLDEN_ENV[case], abs=TOL)
-
-
 # Only the runs where Newton reaches the optim fixed point today. 1_x/2_x never
 # overconsume, so they would not exercise _newton_method_x at all.
-@pytest.mark.parametrize(
-    ("case", "allow_under"),
-    [
-        ("3_competition", False),
-        ("4_2_coupling", False),
-        ("4_4_dynamical", False),
-        ("4_4_dynamical", True),
-    ],
-)
-def test_newton_method_matches_golden(run_toy, monkeypatch, case, allow_under):
+@pytest.mark.parametrize("case", ["3_competition", "4_2_coupling", "4_4_dynamical"])
+def test_newton_method_matches_golden(run_toy, monkeypatch, case):
     """oc_method="newton" lands on the same fixed point as the default optim method.
 
     simulation_count is not compared: Newton takes a different number of re-runs
@@ -240,9 +219,7 @@ def test_newton_method_matches_golden(run_toy, monkeypatch, case, allow_under):
     monkeypatch.setattr(gifbaObject, "_newton_method_x", counting_newton)
 
     expected_iter, expected_period, _, expected_objectives = GOLDEN_RUNS[case]
-    community, env_final, org_final = run_toy(
-        case, oc_method="newton", oc_allow_under=allow_under
-    )
+    community, env_final, org_final = run_toy(case, oc_method="newton")
 
     assert newton_calls, "overconsumption correction never ran"
     assert community.iter_converged == expected_iter
