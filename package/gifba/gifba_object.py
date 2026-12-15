@@ -42,6 +42,30 @@ def _waterfill_cap(demand_per_gram: np.ndarray, rel_abund: np.ndarray, supply: f
 
 
 
+def _uptake_ratio(org_exchange_fluxes: np.ndarray, env_current: np.ndarray) -> np.ndarray:
+    """Compute each metabolite's consumption ratio from gross community uptake.
+
+    Secretion in the current run is ignored: it reaches the environment only in the next
+    iteration (through `_update_media`), and `env_current` already holds the previous
+    iteration's secretion. Netting it here would count that secretion twice.
+
+    Args:
+        org_exchange_fluxes (np.ndarray): Abundance-weighted exchange fluxes V_ij, shape
+            `(n_exchanges, n_models)`. Uptake is negative.
+        env_current (np.ndarray): Available media f_j, shape `(n_exchanges, 1)`. Uptake
+            available is positive.
+
+    Returns:
+        np.ndarray: Ratio of gross uptake to supply, shape `(n_exchanges, 1)`. Exchanges with
+            `|f_j| < 1e-12` get 0.
+    """
+    uptake = -np.minimum(org_exchange_fluxes, 0.0).sum(axis=1).reshape(-1, 1)
+    ratio = np.zeros_like(uptake, dtype=np.float64)
+    present = np.abs(env_current) >= 1e-12
+    ratio[present] = uptake[present] / env_current[present].astype(np.float64)
+    return ratio
+
+
 class gifbaObject:
     """A microbial community simulated with greedy interaction FBA.
 
@@ -695,14 +719,8 @@ class gifbaObject:
         env_current = self.env_fluxes.loc[iteration, 0][:].to_numpy().reshape(-1, 1)   # (row, col) = (n_ex, 1)     # uptake = positive
         org_exchange_fluxes = self.org_fluxes.loc[:, iteration, 0][self.env_fluxes.columns].to_numpy().T # (row, col) = (n_ex, n_org) # uptake = negative flux
 
-        # get org fluxes
-        total_org_flux = org_exchange_fluxes.sum(axis=1).reshape(-1, 1) # (n_ex, n_org) -> (n_ex, 1) sum across orgs
+        overconsumption_ratio = _uptake_ratio(org_exchange_fluxes, env_current)  # (n_ex, 1)
 
-        # check if environment fluxes are under-saturated
-        overconsumption_ratio = np.zeros_like(total_org_flux)
-        with np.errstate(divide='ignore', invalid='ignore'): # ignore division by zero warnings
-            overconsumption_ratio[np.abs(env_current) >= 1e-12] = -total_org_flux[np.abs(env_current) >= 1e-12].astype(np.float64) / env_current[np.abs(env_current) >= 1e-12].astype(np.float64) # only check non-zero env fluxes
-        
         if self.debug:
             print("\nenv fluxes (mmol/(gT/hr)):")
             print(self.env_fluxes.loc[iteration, 0].T)

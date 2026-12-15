@@ -173,10 +173,11 @@ def test_exchange_bounds_stay_scalar(run_toy, case):
 
 @pytest.mark.parametrize("case", TOY_CASES)
 def test_consumption_never_exceeds_media(run_toy, case):
-    """With the default oc_allow_under=True, no iteration consumes more than its media.
+    """No iteration takes up more of a metabolite than its media holds.
 
     Recomputes the overconsumption ratio from the stored frames the same way
-    _check_overconsumption does, for every iteration up to convergence.
+    _check_overconsumption does (gross uptake, ignoring same-run secretion), for
+    every iteration up to convergence.
     """
     community, _, _ = run_toy(case)
     tol = 10.0 ** -community.oc_rounding
@@ -186,6 +187,7 @@ def test_consumption_never_exceeds_media(run_toy, case):
         env = community.env_fluxes.loc[iteration].to_numpy()
         org_total = (
             community.org_fluxes.xs(iteration, level="Iteration")[env_ids]
+            .clip(upper=0)
             .sum(axis=0)
             .to_numpy()
         )
