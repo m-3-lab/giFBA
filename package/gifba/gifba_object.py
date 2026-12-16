@@ -978,7 +978,11 @@ class gifbaObject:
                 solution = self.models[model_idx].optimize()
             
             self.org_fluxes.loc[(model_idx, iteration, 0), list(solution.fluxes.index)] = self.rel_abund[model_idx] * solution.fluxes.values 
-        # do nothing otherwise - already initiated as zeros!
+        else:
+            # set row to zeros
+            self.org_fluxes.loc[(model_idx, iteration, 0), :] = 0.0
+            if self.verbose: print(f"Model {model_idx} failed to meet minimum growth objective ({GROWTH_MIN_OBJ}) and was skipped in iteration {iteration}.")
+            
         return
     
     def _optim_method_x(self,
