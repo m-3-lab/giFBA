@@ -13,36 +13,6 @@ from .config import GROWTH_MIN_OBJ, ROUND
 from .summary import CommunitySummary
 
 
-def _waterfill_cap(demand_per_gram: np.ndarray, rel_abund: np.ndarray, supply: float) -> float:
-    """Find the shared per-gram cap that splits a metabolite's supply across organisms.
-
-    Solves `sum_i a_i * min(X, u_i) = supply` for X, so organisms that want less than X
-    keep their demand and the rest share what is left equally per gram.
-
-    Args:
-        demand_per_gram (np.ndarray): Per-gram uptake demand u_i of each organism, shape
-            `(n_models,)`. Uptake is positive; negative entries (secretion) count as zero
-            demand.
-        rel_abund (np.ndarray): Relative abundance a_i of each organism, shape `(n_models,)`.
-        supply (float): Amount of the metabolite available in the environment
-            (mmol/(gT * hr)), positive.
-
-    Returns:
-        float: The cap X. Equals `max(u)` when the supply covers the whole demand.
-    """
-    demand = np.maximum(0.0, np.asarray(demand_per_gram, dtype=float).flatten()) # secretion = zero demand
-    abund = np.asarray(rel_abund, dtype=float).flatten()
-    max_demand = float(demand.max()) # max(u_i) = max(X) when supply covers all demand
-    if supply >= float(np.sum(abund * demand)):
-        return max_demand
-
-    def residual(cap: float) -> float:
-        return float(np.sum(abund * np.minimum(cap, demand))) - supply # residual = 0 when uptake=supply
-
-    # residual(0) = -supply < 0 and residual(max u) > 0, so [0, max u] always brackets the root.
-    return float(root_scalar(residual, bracket=[0.0, max_demand], method="brentq").root)
-
-
 def _shared_cap(demand_per_gram: np.ndarray,
                 rel_abund: np.ndarray,
                 supply: float,
@@ -105,45 +75,34 @@ def _shared_cap(demand_per_gram: np.ndarray,
     # nobody can live on this supply - when divided among organisms. They can use it, but no way to split it without leaving some below their minimum viable uptake.
     return 0.0, set(wanting)
 
+def _waterfill_cap(demand_per_gram: np.ndarray, rel_abund: np.ndarray, supply: float) -> float:
+    """Find the shared per-gram cap that splits a metabolite's supply across organisms.
 
-def _newton_waterfill_cap(demand_per_gram: np.ndarray, rel_abund: np.ndarray, supply: float) -> float:
-    """
-    Find the shared per-gram cap with a first-order Newton root finder on the water-fill residual.
-
-    Same contract as `_waterfill_cap()`. The residual `g(X) = sum_i a_i * min(X, u_i) - supply` is
-    increasing, concave and piecewise linear, so each Newton step is exact on its linear piece.
-    Starting from `X = max u`, the first step can land left of the root; from there the iterates
-    climb monotonically, at most about one step per distinct demand.
+    Solves `sum_i a_i * min(X, u_i) = supply` for X, so organisms that want less than X
+    keep their demand and the rest share what is left equally per gram.
 
     Args:
         demand_per_gram (np.ndarray): Per-gram uptake demand u_i of each organism, shape
-            `(n_models,)`. Uptake is positive; negative entries (secretion) count as zero demand.
-            Units in ( mmol/(gi * hr) ).
+            `(n_models,)`. Uptake is positive; negative entries (secretion) count as zero
+            demand.
         rel_abund (np.ndarray): Relative abundance a_i of each organism, shape `(n_models,)`.
-        supply (float): Amount of the metabolite available in the environment, positive.
-            Units in ( mmol/(gT * hr) ).
+        supply (float): Amount of the metabolite available in the environment
+            (mmol/(gT * hr)), positive.
 
     Returns:
         float: The cap X. Equals `max(u)` when the supply covers the whole demand.
-            Units in ( mmol/(gi * hr) ).
     """
     demand = np.maximum(0.0, np.asarray(demand_per_gram, dtype=float).flatten()) # secretion = zero demand
     abund = np.asarray(rel_abund, dtype=float).flatten()
-    max_demand = float(demand.max())
+    max_demand = float(demand.max()) # max(u_i) = max(X) when supply covers all demand
     if supply >= float(np.sum(abund * demand)):
         return max_demand
 
-    # Newton iteration from the right end: X <- X - g(X) / g'(X)
-    cap = max_demand
-    for _ in range(demand.size + 2): # guard; the exact piecewise steps finish well before this
-        residual = float(np.sum(abund * np.minimum(cap, demand))) - supply
-        slope = float(np.sum(abund[demand >= cap])) # g'(X) = sum of a_i still on the X branch of min(X, u_i)
-        step = residual / slope
-        cap -= step
-        if abs(step) <= 1e-14 * max(1.0, abs(cap)):
-            break
-    return cap
+    def residual(cap: float) -> float:
+        return float(np.sum(abund * np.minimum(cap, demand))) - supply # residual = 0 when uptake=supply
 
+    # residual(0) = -supply < 0 and residual(max u) > 0, so [0, max u] always brackets the root.
+    return float(root_scalar(residual, bracket=[0.0, max_demand], method="brentq").root)
 
 def _newton_shared_cap(demand_per_gram: np.ndarray,
                        rel_abund: np.ndarray,
@@ -226,6 +185,43 @@ def _newton_shared_cap(demand_per_gram: np.ndarray,
 
     return 0.0, set(wanting)
 
+def _newton_waterfill_cap(demand_per_gram: np.ndarray, rel_abund: np.ndarray, supply: float) -> float:
+    """
+    Find the shared per-gram cap with a first-order Newton root finder on the water-fill residual.
+
+    Same contract as `_waterfill_cap()`. The residual `g(X) = sum_i a_i * min(X, u_i) - supply` is
+    increasing, concave and piecewise linear, so each Newton step is exact on its linear piece.
+    Starting from `X = max u`, the first step can land left of the root; from there the iterates
+    climb monotonically, at most about one step per distinct demand.
+
+    Args:
+        demand_per_gram (np.ndarray): Per-gram uptake demand u_i of each organism, shape
+            `(n_models,)`. Uptake is positive; negative entries (secretion) count as zero demand.
+            Units in ( mmol/(gi * hr) ).
+        rel_abund (np.ndarray): Relative abundance a_i of each organism, shape `(n_models,)`.
+        supply (float): Amount of the metabolite available in the environment, positive.
+            Units in ( mmol/(gT * hr) ).
+
+    Returns:
+        float: The cap X. Equals `max(u)` when the supply covers the whole demand.
+            Units in ( mmol/(gi * hr) ).
+    """
+    demand = np.maximum(0.0, np.asarray(demand_per_gram, dtype=float).flatten()) # secretion = zero demand
+    abund = np.asarray(rel_abund, dtype=float).flatten()
+    max_demand = float(demand.max())
+    if supply >= float(np.sum(abund * demand)):
+        return max_demand
+
+    # Newton iteration from the right end: X <- X - g(X) / g'(X)
+    cap = max_demand
+    for _ in range(demand.size + 2): # guard; the exact piecewise steps finish well before this
+        residual = float(np.sum(abund * np.minimum(cap, demand))) - supply
+        slope = float(np.sum(abund[demand >= cap])) # g'(X) = sum of a_i still on the X branch of min(X, u_i)
+        step = residual / slope
+        cap -= step
+        if abs(step) <= 1e-14 * max(1.0, abs(cap)):
+            break
+    return cap
 
 def _uptake_ratio(org_exchange_fluxes: np.ndarray, env_current: np.ndarray) -> np.ndarray:
     """Compute each metabolite's consumption ratio from gross community uptake.
@@ -1425,13 +1421,7 @@ class gifbaObject:
             self._solve_models(iteration)
             return
 
-    
 
-
-    
-    
-    
-    
     def __enter__(self):
         """Context manager entry point."""
         return self
