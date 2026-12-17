@@ -35,7 +35,8 @@ def test_convergence_matches_golden(run_toy, case):
 
     assert community.iter_converged == expected_iter
     assert community.periodicity == expected_period
-    # simulation_count counts LP solves that cleared GROWTH_MIN_OBJ. It jumps if
+    # simulation_count counts LP solves that cleared GROWTH_MIN_OBJ plus the
+    # minimum-viable-uptake LPs of the overconsumption correction. It jumps if
     # the overconsumption re-run loop changes behavior, which makes it a cheap
     # canary for _check_overconsumption regressions.
     assert community.simulation_count == expected_simulation_count

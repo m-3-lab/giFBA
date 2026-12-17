@@ -9,13 +9,20 @@ The communities here are built in code. Three organisms share two nutrients:
 Capping one nutrient lowers ``o1``'s demand for the other, which can leave an
 earlier cap on that other nutrient too tight. The "stale" cases are built so
 that this happens, and the correction must push the stale cap back up.
+
+A second toy covers maintenance: two organisms share A, and an ``ATPM`` lower
+bound gives an organism a minimum viable uptake. The shared cap must exclude an
+organism that cannot grow at it instead of cycling through re-runs.
 """
+
+import warnings
 
 import cobra as cb
 import numpy as np
 import pytest
 
-from gifba.gifba_object import _uptake_ratio, _waterfill_cap, gifbaObject
+from gifba.config import GROWTH_MIN_OBJ
+from gifba.gifba_object import _shared_cap, _uptake_ratio, _waterfill_cap, gifbaObject
 
 SOLVER = "glpk"
 N_ITERATIONS = 10
@@ -141,7 +148,9 @@ def test_oc_log_entries_are_complete() -> None:
     community = _three_org_community(5, 6, [0.25, 0.25, 0.5])
     community.run_gifba(n_iterations=N_ITERATIONS, method="pfba")
 
-    keys = {"iteration", "rerun", "exchange", "action", "X", "ratio_before", "ratio_after"}
+    keys = {
+        "iteration", "rerun", "exchange", "action", "X", "excluded", "ratio_before", "ratio_after"
+    }
     assert community.oc_log
     for entry in community.oc_log:
         assert set(entry) == keys
@@ -204,3 +213,122 @@ def test_uptake_ratio_skips_empty_media() -> None:
     env_current = np.array([[0.0], [4.0]])
     ratio = _uptake_ratio(org_exchange_fluxes, env_current)
     assert ratio.flatten() == pytest.approx([0.0, 0.5])
+
+
+def _make_atpm_model(model_id: str, atpm_lb: float | None) -> cb.Model:
+    """Build an organism that turns A into biomass, optionally with a maintenance drain.
+
+    Args:
+        model_id: Model ID and name.
+        atpm_lb: Lower bound on ``ATPM: A_c ->``, or None for no maintenance reaction.
+
+    Returns:
+        A GLPK-pinned model ``EX_A_e -> TR -> A_c -> BIO`` with a ``BIO`` objective.
+    """
+    model = cb.Model(model_id)
+    model.name = model_id
+    a_e = cb.Metabolite("A_e", compartment="e")
+    a_c = cb.Metabolite("A_c", compartment="c")
+
+    exchange = cb.Reaction("EX_A_e", lower_bound=-1000.0, upper_bound=1000.0)
+    exchange.add_metabolites({a_e: -1.0})
+    transport = cb.Reaction("TR", lower_bound=0.0, upper_bound=1000.0)
+    transport.add_metabolites({a_e: -1.0, a_c: 1.0})
+    biomass = cb.Reaction("BIO", lower_bound=0.0, upper_bound=1000.0)
+    biomass.add_metabolites({a_c: -1.0})
+    reactions = [exchange, transport, biomass]
+
+    if atpm_lb is not None:
+        atpm = cb.Reaction("ATPM", lower_bound=atpm_lb, upper_bound=1000.0)
+        atpm.add_metabolites({a_c: -1.0})
+        reactions.append(atpm)
+
+    model.add_reactions(reactions)
+    model.objective = "BIO"
+    model.solver = SOLVER
+    return model
+
+
+def _atpm_community(atpm_lbs: tuple[float | None, float | None], **kwargs: object) -> gifbaObject:
+    """Build the unrun o1/o2 maintenance community on 6 of A at equal abundance."""
+    models = [_make_atpm_model("o1", atpm_lbs[0]), _make_atpm_model("o2", atpm_lbs[1])]
+    return gifbaObject(models, {"EX_A_e": -6.0}, rel_abund=[0.5, 0.5], **kwargs)
+
+
+def _run_without_user_warning(community: gifbaObject):
+    """Run the community, failing on any UserWarning (e.g. the re-run limit)."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        return community.run_gifba(n_iterations=N_ITERATIONS, method="pfba")
+
+
+def test_infeasible_at_fair_share_is_excluded() -> None:
+    """o1 needs 7 of A but its fair share is 6: it is excluded and o2 takes the whole supply."""
+    community = _atpm_community((7.0, None))
+    _, org_final = _run_without_user_warning(community)
+
+    assert _per_gram_growth(community, org_final) == pytest.approx([0.0, 12.0], abs=TOL)
+    ratios = _gross_ratios(community, community.iter_converged)
+    assert ratios["EX_A_e"] == pytest.approx(1.0, abs=TOL)
+    assert any(0 in entry["excluded"] for entry in community.oc_log)
+    assert not community.oc_unresolved
+
+
+def test_feasible_at_fair_share_is_kept() -> None:
+    """o1 needs 4 of A and its fair share is 6: both keep the equal per-gram cap."""
+    community = _atpm_community((4.0, None))
+    _, org_final = _run_without_user_warning(community)
+
+    assert _per_gram_growth(community, org_final) == pytest.approx([2.0, 6.0], abs=TOL)
+    assert all(not entry["excluded"] for entry in community.oc_log)
+
+
+def test_nobody_viable() -> None:
+    """Both need 7 of A on a fair share of 6: both are excluded without hitting the re-run limit."""
+    community = _atpm_community((7.0, 7.0))
+    _, org_final = _run_without_user_warning(community)
+
+    assert _per_gram_growth(community, org_final) == pytest.approx([0.0, 0.0], abs=TOL)
+    assert not community.oc_unresolved
+
+
+@pytest.mark.parametrize(
+    ("demand", "rel_abund", "supply", "min_uptake", "expected_cap", "expected_excluded"),
+    [
+        ((12.0, 12.0), (0.5, 0.5), 6.0, (7.0, 0.0), 12.0, {0}),
+        ((12.0, 12.0), (0.5, 0.5), 6.0, (4.0, 0.0), 6.0, set()),
+        ((12.0, 12.0), (0.5, 0.5), 6.0, (7.0, 7.0), 0.0, {0, 1}),
+        # a fair share of 4 rescues the m = 3 organisms once the m = 5 one is gone
+        ((12.0, 12.0, 12.0), (1 / 3, 1 / 3, 1 / 3), 4.0, (5.0, 3.0, 3.0), 6.0, {0}),
+        # tied minimums leave together, so model order does not pick the survivor
+        ((12.0, 12.0, 12.0), (1 / 3, 1 / 3, 1 / 3), 3.0, (5.0, 5.0, 1.0), 9.0, {0, 1}),
+        # an organism without demand is never excluded
+        ((0.0, 12.0), (0.5, 0.5), 3.0, (0.0, 1.0), 6.0, set()),
+    ],
+)
+def test_shared_cap(
+    demand: tuple[float, ...],
+    rel_abund: tuple[float, ...],
+    supply: float,
+    min_uptake: tuple[float, ...],
+    expected_cap: float,
+    expected_excluded: set[int],
+) -> None:
+    """Organisms whose minimum viable uptake exceeds the cap are removed, largest first."""
+    cap, excluded = _shared_cap(np.array(demand), np.array(rel_abund), supply, np.array(min_uptake))
+    assert cap == pytest.approx(expected_cap, abs=1e-9)
+    assert excluded == expected_excluded
+
+
+def test_min_viable_uptake() -> None:
+    """With nothing else limiting, o1 needs its ATPM drain plus minimum growth, and the model is restored."""
+    community = _atpm_community((7.0, None))
+    count_before = community.simulation_count
+
+    m = community._min_viable_uptake(0, "EX_A_e")
+
+    assert m == pytest.approx(7.0 + GROWTH_MIN_OBJ, abs=1e-6)
+    assert community.simulation_count == count_before + 1
+    model = community.models[0]
+    assert str(model.objective.expression).startswith("1.0*BIO")
+    assert model.reactions.BIO.lower_bound == 0.0
