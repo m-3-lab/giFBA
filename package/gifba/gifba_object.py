@@ -969,7 +969,7 @@ class gifbaObject:
             print(f"Objective value (model {model_idx}): {growth_check}")
 
 
-        if growth_check > GROWTH_MIN_OBJ:
+        if growth_check >= GROWTH_MIN_OBJ:
             self.simulation_count +=1
             if self.method == "pfba":
                 solution = cb.flux_analysis.parsimonious.pfba(self.models[model_idx])
