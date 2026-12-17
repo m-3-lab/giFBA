@@ -363,6 +363,23 @@ def check_method(method):
 
     return method
 
+def check_oc_method(oc_method: object) -> str:
+    """Validate the overconsumption-correction method name.
+
+    Args:
+        oc_method (object): `"optim"` (default, brentq water-fill) or `"newton"` (Newton
+            water-fill with lazy minimum-uptake LPs; same result, fewer LPs).
+
+    Returns:
+        str: The method name, unchanged.
+
+    Raises:
+        ValueError: If `oc_method` is not `"optim"` or `"newton"`.
+    """
+    if oc_method not in ("optim", "newton"):
+        raise ValueError(f"oc_method must be 'optim' or 'newton', got {oc_method!r}.")
+    return oc_method
+
 def prep_micom_cfba(community_id, ids, paths, rel_abund=None):
     """Build a compartmentalized cFBA model from a MICOM community.
 

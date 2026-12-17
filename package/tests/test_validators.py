@@ -127,6 +127,26 @@ def test_check_method_rejects(method, message):
         utils.check_method(method)
 
 
+@pytest.mark.parametrize("oc_method", ["optim", "newton"])
+def test_check_oc_method(oc_method):
+    assert utils.check_oc_method(oc_method) == oc_method
+
+
+@pytest.mark.parametrize("oc_method", ["Newton", "secant", "", None, 1])
+def test_check_oc_method_rejects(oc_method):
+    with pytest.raises(ValueError, match="oc_method must be 'optim' or 'newton'"):
+        utils.check_oc_method(oc_method)
+
+
+def test_unknown_oc_method_is_rejected_by_the_constructor():
+    """A typo in oc_method raises instead of silently running optim."""
+    from gifba import gifbaObject
+
+    model = cb.Model("m")
+    with pytest.raises(ValueError, match="oc_method"):
+        gifbaObject([model], {}, oc_method="newtn")
+
+
 # --------------------------------------------------------------------------
 # check_models
 # --------------------------------------------------------------------------
