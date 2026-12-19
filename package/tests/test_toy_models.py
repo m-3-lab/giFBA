@@ -12,8 +12,6 @@ import pytest
 
 from gifba.gifba_object import gifbaObject
 from golden_values import GOLDEN_ENV, GOLDEN_ITERS, GOLDEN_RUNS, TOY_CASES
-from test_overconsumption import ALL_CASES, ATPM_CASES, build_oc_community
-from test_overconsumption import N_ITERATIONS as N_OC_ITERATIONS
 
 # Golden values are exactly representable today, but compare with a tolerance
 # anyway: a solver or convergence-threshold change should fail with a readable
@@ -203,56 +201,10 @@ def test_consumption_never_exceeds_media(run_toy, case):
         )
 
 
-OC_COMMUNITIES = tuple(ALL_CASES) + tuple(ATPM_CASES)
-
-
-def _run_both_methods(toy_community, case):
-    """Run one community under optim and under newton, returning the two run communities."""
-    runs = {}
-    for oc_method in ("optim", "newton"):
-        if case in OC_COMMUNITIES:
-            community = build_oc_community(case, oc_method=oc_method)
-            community.run_gifba(n_iterations=N_OC_ITERATIONS, method="pfba")
-        else:
-            community = toy_community(case, oc_method=oc_method)
-            community.run_gifba(n_iterations=GOLDEN_ITERS, method="pfba")
-        runs[oc_method] = community
-    return runs["optim"], runs["newton"]
-
-
-@pytest.mark.parametrize("case", TOY_CASES + OC_COMMUNITIES)
-def test_newton_matches_optim(toy_community, case):
-    """oc_method="newton" makes the same corrections as optim and never solves more LPs."""
-    optim, newton = _run_both_methods(toy_community, case)
-
-    # same fixed point
-    assert newton.iter_converged == optim.iter_converged
-    assert newton.periodicity == optim.periodicity
-    pd.testing.assert_frame_equal(newton.env_fluxes, optim.env_fluxes, check_exact=False, atol=1e-6)
-    pd.testing.assert_frame_equal(newton.org_fluxes, optim.org_fluxes, check_exact=False, atol=1e-6)
-
-    # same corrections, in the same order
-    assert len(newton.oc_log) == len(optim.oc_log)
-    for new_entry, old_entry in zip(newton.oc_log, optim.oc_log):
-        for key in ("iteration", "rerun", "exchange", "action", "excluded"):
-            assert new_entry[key] == old_entry[key], key
-        if old_entry["X"] is None:
-            assert new_entry["X"] is None
-        else:
-            assert new_entry["X"] == pytest.approx(old_entry["X"], abs=1e-6)
-        assert new_entry["ratio_before"] == pytest.approx(old_entry["ratio_before"], abs=1e-6)
-        assert new_entry["ratio_after"] == pytest.approx(old_entry["ratio_after"], abs=1e-6)
-    assert newton._oc_caps == pytest.approx(optim._oc_caps, abs=1e-6)
-    assert newton._oc_excluded == optim._oc_excluded
-
-    # lazy minimum-uptake LPs can only save work
-    assert newton.simulation_count <= optim.simulation_count
-
-
 def test_newton_debug_output_runs(toy_community, capsys):
-    """oc_method="newton" with debug printing runs through an overconsuming toy case."""
+    """Debug printing runs through an overconsuming toy case and reports the Newton cap."""
     # debug goes to run_gifba: it overwrites the constructor's debug flag
-    community = toy_community("3_competition", oc_method="newton")
+    community = toy_community("3_competition")
     community.run_gifba(n_iterations=GOLDEN_ITERS, method="pfba", debug=True)
 
     assert community.oc_log, "overconsumption correction never ran"

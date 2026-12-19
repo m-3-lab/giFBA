@@ -12,6 +12,7 @@ Run as a script to print run IDs that match a status, for use as a `--run-list` 
 """
 
 import argparse
+import inspect
 import json
 import logging
 import os
@@ -228,21 +229,38 @@ def setup_logging() -> logging.Logger:
 # giFBA provenance and overconsumption diagnostics
 def check_gifba_has_oc_fix(gifba_object_class: type) -> None:
     """
-    Stop the run if this node's gifba predates the overconsumption fix.
+    Stop the run if this node's gifba predates the current overconsumption correction.
 
-    The version number did not change with the fix (0.3.0 before and after), so check for a
-    method the fix added instead.
+    The version number has stayed at 0.3.0 through these changes, so check for what each one
+    changed instead:
+
+    - the overconsumption fix added `_apply_oc_action`;
+    - removing the brentq cap method dropped `_optim_method_x`, so every run uses the Newton cap
+      with lazy minimum-viable-uptake LPs and `gifba_pfba_calls` is comparable across runs;
+    - the minimum-viable-uptake LP keeps an existing floor on the objective reaction
+      (`max(objective.lower_bound, GROWTH_MIN_OBJ)`).
 
     Args:
         gifba_object_class (type): `gifba.gifbaObject`.
 
     Raises:
-        RuntimeError: If the class has no `_apply_oc_action` method.
+        RuntimeError: If any of the three changes is missing.
     """
+    missing = []
     if not hasattr(gifba_object_class, "_apply_oc_action"):
+        missing.append("the overconsumption fix (_apply_oc_action)")
+    if hasattr(gifba_object_class, "_optim_method_x"):
+        missing.append("removal of the optim cap method (_optim_method_x still present)")
+    try:
+        mvu_source = inspect.getsource(gifba_object_class._min_viable_uptake)
+    except (AttributeError, OSError, TypeError):
+        mvu_source = ""
+    if "max(objective.lower_bound" not in mvu_source:
+        missing.append("the minimum-viable-uptake floor fix in _min_viable_uptake")
+    if missing:
         raise RuntimeError(
-            "gifba on this node predates the overconsumption fix (commit b65efb1). "
-            "Reinstall gifba from the current main branch before rerunning the benchmark."
+            "gifba on this node is out of date; it lacks " + "; ".join(missing) + ". "
+            "Reinstall gifba from the current main branch before running the benchmark."
         )
     return
 
@@ -296,9 +314,12 @@ def summarize_oc(community: object) -> dict:
     Returns:
         dict: `gifba_oc_caps`, `gifba_oc_lifts` and `gifba_oc_refills` (counts over all
             iterations), `gifba_oc_unresolved` (metabolites that hit `oc_max_reruns`, as
-            `{"iteration", "exchange", "ratio"}`), `gifba_oc_max_reruns` and `gifba_oc_log`
-            (every correction, see `gifbaObject.oc_log`).
+            `{"iteration", "exchange", "ratio"}`), `gifba_oc_max_reruns`, `gifba_oc_rounding`
+            and `gifba_growth_min_obj` (the settings the run used, since their defaults may
+            change) and `gifba_oc_log` (every correction, see `gifbaObject.oc_log`).
     """
+    from gifba.config import GROWTH_MIN_OBJ
+
     actions = [entry["action"] for entry in community.oc_log]
     return {
         "gifba_oc_caps": actions.count("cap"),
@@ -306,6 +327,8 @@ def summarize_oc(community: object) -> dict:
         "gifba_oc_refills": actions.count("refill"),
         "gifba_oc_unresolved": community.oc_unresolved,
         "gifba_oc_max_reruns": community.oc_max_reruns,
+        "gifba_oc_rounding": community.oc_rounding,
+        "gifba_growth_min_obj": GROWTH_MIN_OBJ,
         "gifba_oc_log": community.oc_log,
     }
 

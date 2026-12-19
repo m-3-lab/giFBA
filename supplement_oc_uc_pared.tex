@@ -1,0 +1,295 @@
+\documentclass[a4paper,12pt]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage[english]{babel}
+\usepackage{amsmath}
+\usepackage[linesnumbered,ruled,vlined]{algorithm2e}
+\usepackage{tcolorbox}
+\usepackage{amssymb}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, linkcolor=blue!60!black, urlcolor=blue!60!black}
+
+% Macro to suppress line number for a single line
+\let\oldnl\nl
+\newcommand{\nonl}{\renewcommand{\nl}{\let\nl\oldnl}}
+
+% Rounded consumption ratio
+\newcommand{\Or}{\tilde{O}}
+
+% Reference to a numbered note (see the Notes section)
+\newcommand{\nt}[1]{\textsuperscript{\,[#1]}}  % use as \nt{\ref{n:bars}}; numbers follow the Notes order
+
+% Custom environment for explanations
+\newtcolorbox{exbox}[1][]{colback=blue!5!white, colframe=blue!75!black,
+  fonttitle=\bfseries, title=Explanation, #1}
+
+\SetKwProg{Fn}{Function}{:}{}
+\SetKwFunction{Solve}{Solve}
+\SetKwFunction{SharedCap}{SharedCap}
+\SetKwFunction{WaterFill}{WaterFill}
+
+\begin{document}
+
+\title{Greedy Interaction Flux Balance Analysis (giFBA) Algorithm Explanation}
+\author{Microbiome Metabolic Modeling Lab}
+\date{}
+\maketitle
+\vspace{-1.5em}
+
+
+%==========================================================
+\section*{Parameters and Variable Descriptions}
+\bgroup
+\def\arraystretch{1.1}%
+\begin{tabular}{lll}
+\textbf{Symbol} & \textbf{Description} & \textbf{Units}\\
+\hline
+$n$ & Outer iteration index & -- \\
+$i$ & Organism index & --\\
+$j$ & Exchange metabolite index & --\\
+$a_i$ & Relative abundance &  $\text{g}_i/\text{g}_T$\\
+$M_i$ & Constraint-based model of organism $i$ & --\\
+$f_{n,j}$ & Environment flux (supply) & $\text{mmol}/(\text{g}_T\,\text{hr})$\\
+$V_{n,i,j}$ & Community exchange flux, $a_i v_{i,j}$ &  $\text{mmol}/(\text{g}_T\,\text{hr})$ \\
+$v_{i}$ & Organism fluxes &  $\text{mmol}/(\text{g}_i\,\text{hr})$ \\
+$lb_{i,j}$ & Exchange lower bound &  $\text{mmol}/(\text{g}_i\,\text{hr})$\\
+$\lambda$ & Relaxation ratio (\texttt{relaxation\_ratio}, 1) & -- \\
+$O_j$, $\Or_j$ & Consumption ratio; $\Or_j$ rounded to $\rho$ places & -- \\
+$u_{i,j}$ & Uptake demand & $\text{mmol}/(\text{g}_i\,\text{hr})$\\
+$X_j$ & Shared per-gram cap & $\text{mmol}/(\text{g}_i\,\text{hr})$\\
+$m_{i,j}$ & Minimum viable uptake & $\text{mmol}/(\text{g}_i\,\text{hr})$\\
+$\mu_{min}$ & Minimum growth (\texttt{GROWTH\_MIN\_OBJ}, 0.01) & $1/\text{hr}$\\
+$\mathcal{C}$, $\mathcal{F}$ & Capped / frozen metabolites & -- \\
+$\mathcal{E}_j$ & Organisms barred from $j$ & -- \\
+$\mathcal{W}$, $\mathcal{I}$ & Organisms wanting / sharing a cap & -- \\
+$c_j$, $c_{max}$ & Corrections to $j$; limit (\texttt{oc\_max\_reruns}, 50) & -- \\
+$\rho$, $\epsilon$ & Rounding places (\texttt{oc\_rounding}, 12); $\epsilon = 10^{-\rho}$ & --
+\end{tabular}
+\egroup
+
+
+%==========================================================
+\section*{Update Environment Function}
+
+The outer loop is a fixed-point iteration on the environment. Each metabolite's supply is the base medium plus everything the community secreted in the previous iteration:
+\[
+f_{n+1,j} = g_j(f_n) = f_{0,j} + \sum_i \max\left[0,\, V_{n,i,j}(a, f_n, M)\right].
+\]
+The method has converged when $f_{n+1} = f_n$. For solutions that oscillate or converge slowly, a relaxed update can be used. The default, $\lambda = 1$, is the plain update.
+\[
+f_{n+1} = \lambda\, g(f_n) + (1-\lambda) f_n.
+\]
+
+
+%==========================================================
+\clearpage
+\section*{Organism Exchange Flux Function}
+
+Within one iteration the organisms compete for $f_n$. The loop makes one of three moves per pass. It pushes down the worst over-consumed metabolite with a shared cap. Otherwise it pushes up a stale cap. Otherwise it stops. A cap is stale when it is under-used while some organism is still held at it. The stale set used on the push-up line is
+\[
+\mathcal{S} = \left\{ j \in \mathcal{C} \setminus \mathcal{F} \;:\; \Or_j < 1 \ \text{and}\ \exists\, i \notin \mathcal{E}_j \text{ with } u_{i,j} \ge X_j - \epsilon \right\}.
+\]
+
+\begin{algorithm}[H]
+\SetAlgoLined
+\KwData{$a$, $f_n$, $M$}
+\KwResult{$V_n$}
+Initialize $\mathcal{C} = \mathcal{F} = \emptyset$, \ $\mathcal{E}_j = \emptyset$, \ $c_j = 0$ for all $j$\nt{\ref{n:reset}}
+
+$(u, V', O) = \Solve()$
+
+\While{True}{
+\uIf(\tcp*[f]{over: push down}){$\max_{j} \Or_j > 1$\nt{\ref{n:round}}}{
+ID Most Over-Consumed: $j^* = \arg\max_{j} O_j$
+
+\vspace{2pt}
+
+Find Shared Cap: $(X, \mathcal{E}) = \SharedCap(j^*)$
+
+\vspace{2pt}
+
+$X_{j^*} = X$, \ $\mathcal{E}_{j^*} = \mathcal{E}_{j^*} \cup \mathcal{E}$, \ $\mathcal{C} = \mathcal{C} \cup \{j^*\}$, \ $c_{j^*}$\texttt{++}\nt{\ref{n:bars}}\;
+
+\vspace{2pt}
+
+Resolve: $(u, V', O) = \Solve()$\;
+}
+\vspace{4pt}
+\uElseIf(\tcp*[f]{under: push up}){$\mathcal{S} \neq \emptyset$\nt{\ref{n:held}}}{
+ID Most Stale: $j^* = \arg\min_{j \in \mathcal{S}} O_j$
+
+\vspace{2pt}
+
+\lIf{$c_{j^*} \ge c_{max}$}{freeze: $\mathcal F= \mathcal F\cup \{j^*\}$, continue\nt{\ref{n:freeze}}}
+
+\vspace{2pt}
+
+Lift Cap: $\mathcal{C} = \mathcal{C} \setminus \{j^*\}$, \ $\mathcal{E}_{j^*} = \emptyset$, \ $c_{j^*}$\texttt{++}\nt{\ref{n:bars},\ref{n:one}}
+
+\vspace{2pt}
+
+\nonl Resolve \ $(u, V', O) = \Solve()$\;
+
+\If(\tcp*[f]{refill}){$\Or_{j^*} > 1$}{
+$(X, \mathcal{E}) = \SharedCap(j^*)$
+
+\vspace{2pt}
+
+$X_{j^*} = X$, \ $\mathcal{E}_{j^*} = \mathcal{E}$, \ $\mathcal{C} = \mathcal{C} \cup \{j^*\}$\;
+
+\vspace{2pt}
+
+Resolve: $(u, V', O) = \Solve()$\;
+}
+}
+\lElse{\Return{$V_{n} = V'$}}
+}
+\end{algorithm}
+
+
+
+%==========================================================
+\clearpage
+\section*{Solve Function}
+
+\Solve re-simulates every organism under the current caps and bars.
+
+\begin{algorithm}[H]
+\SetAlgoLined
+\KwData{$a$, $f_n$, $M$, $\mathcal{C}$, $X$, $\mathcal{E}$}
+\KwResult{$u$, $V'$, $O$}
+\textbf{Set bounds} for every $M_i$:
+\[ lb_{i,j} = \begin{cases} -\frac{1}{a_i} f_{n,j} & j \notin \mathcal{C} \\ -X_j & j \in \mathcal{C},\ i \notin \mathcal{E}_j \\ 0 & j \in \mathcal{C},\ i \in \mathcal{E}_j \end{cases} \]\vspace{-\baselineskip}
+\vspace{2pt}
+
+\textbf{Simulate:} \ $v'_i = \text{pFBA}(M_i)$, \ set $v'_i = 0$ if infeasible or growth $< \mu_{min}$\nt{\ref{n:pfba}}
+\vspace{2pt}
+
+\textbf{Scale exchanges:}  $V'_{i,j} = a_i v'_{i,j}$ 
+\vspace{2pt}
+
+\textbf{Record demand:} $u_{i,j} = \max(0, -v'_{i,j})$
+\vspace{2pt}
+
+\textbf{Calculate consumption ratio:} \ $O_j = \sum_i a_i u_{i,j} \,/\, f_{n,j}$\nt{\ref{n:ratio}}
+\vspace{2pt}
+
+\Return{$(u, V', O)$}
+\end{algorithm}
+
+
+%==========================================================
+\section*{Shared Cap Function}
+
+\begin{algorithm}[H]
+\SetAlgoLined
+\KwData{$j$, \ $u_{\cdot,j}$, \ $f_{n,j}$}
+\KwResult{$X_j$, \ $\mathcal{E}_j$}
+$\mathcal{W} = \mathcal{I} = \{ i : u_{i,j} > 0 \}$
+
+\vspace{2pt}
+
+Compute Viability Minimum: $m_{i,j}$ for $i \in \mathcal{W}$\nt{\ref{n:mvu}}\;
+
+\vspace{2pt}
+
+\While{$\mathcal{I} \neq \emptyset$}{
+
+\vspace{2pt}
+
+$X = \WaterFill(\mathcal{I})$\nt{\ref{n:wf}}\;
+
+\vspace{2pt}
+
+\lIf{$m_{i,j} \le X + \epsilon$ for all $i \in \mathcal{I}$}{\Return{$(X, \ \mathcal{W} \setminus \mathcal{I})$}}
+
+Drop the largest $m_{i,j}$ from $\mathcal{I}$\nt{\ref{n:mvu}}\;
+}
+\Return{$(0, \ \mathcal{W})$}\tcp*{nobody can live on $f_{n,j}$}
+\end{algorithm}
+
+\noindent \WaterFill{$\mathcal{I}$} returns the cap $X \in [0, \max_{i \in \mathcal{I}} u_{i,j}]$ that solves
+\[
+\sum_{i \in \mathcal{I}} a_i \min(u_{i,j}, X) = f_{n,j}.
+\]
+
+
+%==========================================================
+\section*{Notes}
+
+\begin{enumerate}
+
+\item\label{n:reset} \textbf{Reset.} $\mathcal{C}$, $X$, $\mathcal{E}$, $\mathcal{F}$ and $c$ are cleared at the start of every outer iteration $n$. Caps do not carry across iterations.
+
+\item\label{n:round} \textbf{Rounding.} Ratios are rounded to $\rho$ decimal places ($\Or_j$) before they are compared with 1, so floating-point noise in the LP solutions does not trigger corrections. Comparisons of an uptake with a cap, and of $m_{i,j}$ with $X$, use the tolerance $\epsilon = 10^{-\rho}$. Here $\rho$ = \texttt{oc\_rounding}, default 12.
+
+\item\label{n:bars} \textbf{Bars.} Organisms in $\mathcal{E}_j$ get barred from using $j$ so $lb_{i,j} = 0$ for the rest of the iteration. A later push-down on $j$ takes the union with the existing bars. A barred organism reports zero demand, so it is not in $\mathcal{W}$ and would otherwise be dropped. A lift clears the bars so that the probe sees every organism's demand. The refill then decides the bars again from scratch.
+
+\item\label{n:held} \textbf{Held at cap.} An organism is held at the cap when $u_{i,j} \ge X_j - \epsilon$ ($\ge$ is a technicality due to numerical precision).  Only organisms not barred from using $j$ count. A barred organism sits at zero uptake, so without this rule a cap of 0 would look held by everyone and would be pushed up forever. A cap of 0 is therefore never pushed up. 
+
+\item\label{n:freeze} \textbf{Freezing.} Each metabolite may be corrected at most $c_{max}$ times per iteration ($c_{max}$ = \texttt{oc\_max\_reruns}, default 50). A metabolite picked when $c_j = c_{max}$ is frozen. It is added to $\mathcal{F}$, keeps its current cap and bars, and is skipped by the under-consumption branch for the rest of the iteration. Over-consumption must be adjusted, to ensure feasibility. A warning is issued and the metabolite is recorded in \texttt{oc\_unresolved}. Push-ups are therefore bounded by about $c_{max}$ times the number of exchanges. Push-downs are not limited by $c_{max}$, but $c_j$ does increment on any correction, not only push-downs.
+
+\item\label{n:one} \textbf{One correction.} A lift and its refill together count as one correction toward $c_{j^*}$.
+
+\item\label{n:pfba} \textbf{pFBA.} Parsimonious flux balance analysis \href{https://www.embopress.org/doi/full/10.1038/msb.2010.47}{(Lewis et al.\ 2010)}. An organism that is infeasible or grows below $\mu_{min}$ contributes zero flux.
+
+\item\label{n:ratio} \textbf{Consumption ratio.} $O_j$ counts gross uptake only. Secretion within the current iteration is not subtracted, because it reaches the environment only through the update $f_{n+1}$. $f_{n,j}$ already holds the previous iteration's secretion, so netting it again would count it twice. If $|f_{n,j}| < 10^{-12}$, $O_j = 0$. 
+
+\item\label{n:mvu} \textbf{Minimum viable uptake.} $m_{i,j}$ is the smallest uptake of $j$ that lets organism $i$ grow:
+\[
+m_{i,j} = \min\, (-v_{i,j}) \quad \text{s.t.} \quad S_i v_i = 0,\ \ lb_i \le v_i \le ub_i,\ \ v_{i,\text{bio}} \ge \mu_{min}.
+\]
+The exchange for $j$ is opened to $-1000$, and every other bound is left as \Solve last set it, including caps on other metabolites. The LP maximizes $v_{i,j}$, and $m_{i,j} = \max(0, -v_{i,j})$. If the LP is infeasible, $m_{i,j} = \infty$. When the largest $m_{i,j}$ is dropped, every organism within $\epsilon$ of it is dropped too, so the result does not depend on model order. This is akin to FVA for one metabolite, subjected to absolute growth requirement (not percent of optimum). 
+
+\item\label{n:wf} \textbf{WaterFill shortcut.} If $f_{n,j} \ge \sum_{i \in \mathcal{I}} a_i u_{i,j}$, the supply covers the whole demand and $X = \max_{i \in \mathcal{I}} u_{i,j}$.
+\end{enumerate}
+
+
+%==========================================================
+\section*{Discussion}
+
+\begin{exbox}[title=Why water-filling is fair per gram]
+The cap $X_j$ is the same for every included organism, in units per gram of that organism. Organisms that want less than $X_j$ keep what they asked for. Every other included organism receives exactly $X_j$. A more abundant organism takes more in total only because it has more grams at the same rate. The left side of the water-filling equation is continuous and non-decreasing in $X$. It is $0$ at $X = 0$ and equals the total demand at $X = \max_i u_{i,j}$. So a single root lies in $[0, \max_i u_{i,j}]$ whenever the metabolite is over-consumed.
+\end{exbox}
+
+\begin{exbox}[title=Why lift before pushing up]
+An organism held at a cap reports an uptake of exactly $X_j$, not what it would take without the cap. Its true demand is censored, so the cap cannot be raised from the current fluxes. Lifting the cap and re-solving (the probe) reveals the demand. If the community no longer over-consumes $j$, the cap stays off. Otherwise it is refilled from the probe demands. This places the new cap between the old cap and the uncapped demand, so that $O_j = 1$.
+\end{exbox}
+
+\begin{exbox}[title=Why over-consumption comes first]
+Over-consumption breaks mass balance, while under-consumption only leaves food unused, so feasibility comes first. A probe also needs a settled state. If another metabolite were still over-consumed, the probe would read demands that are about to change. The loop still interleaves the two moves: after each push-up it checks for over-consumption again.
+\end{exbox}
+
+\begin{exbox}[title=Why capping $j$ never makes $j$ itself stale]
+Organisms below the cap face the same LP as before, so they keep their uptake. Viable organisms above the cap take exactly $X_j$. The water-filling equation then gives $O_j = 1$. A cap goes stale only when a later cap on another metabolite lowers an organism's need for $j$.
+\end{exbox}
+
+\begin{exbox}[title=Viability and barring]
+An organism's uptake as a function of the cap is $0$ for $X < m_{i,j}$ and $\min(X, u_{i,j})$ above it. The jump exists for every organism, because growth below $\mu_{min}$ is treated as zero. A maintenance floor such as ATPM only makes $m_{i,j}$ large enough to matter. The jump makes the cap problem non-convex, so it is not posed as one LP. The only extra LPs are the ones for $m_{i,j}$. The loop then re-solves the plain water-filling equation at most once per organism.
+
+Without the exclusion step, a cap below $m_{i,j}$ would zero the organism. The metabolite would look under-used, a push-up would revive the organism, and the refill would set the same cap again. This would cycle until $c_{max}$. Dropping the largest $m_{i,j}$ first is a deterministic choice, since more than one set $\mathcal{I}$ can satisfy the stopping rule.
+
+Once an organism is dropped, the shared cap rises, often above its $m_{i,j}$. Without the bar it would take up $j$ again and over-consume it. If every organism is dropped, the cap is 0 and all of them are barred. Nobody is held at that cap, so it is never treated as stale.
+\end{exbox}
+
+\begin{exbox}[title=Example: a stale cap]
+Three organisms with $a = (0.25, 0.25, 0.5)$ share A and B, with $f_A = 5$ and $f_B = 6$. Organism 1 needs A and B together, organism 2 uses only A and organism 3 only B.
+\begin{enumerate}
+\item First solve: $O_A = 2$, $O_B = 1.83$. A is capped at $X_A = 10$.
+\item Organism 1 now takes 10 B, so $O_B = 1.42$. B is capped at $X_B = 8$.
+\item Organism 1 is now limited by B and takes 8 A. $O_A = 0.9$ while organism 2 is still held at 10, so A is stale. The probe shows organism 2 wants 20. The refill solves
+\[ 0.25 \cdot 8 + 0.25\, X_A = 5 \ \Rightarrow\ X_A = 12. \]
+\end{enumerate}
+Growth per gram is $(8, 12, 8)$ and all of A and B is used. Without the push-up the loop would stop at $(8, 10, 8)$ with 0.5 of A unused. The walkthrough gives the full trace.
+\end{exbox}
+
+\begin{exbox}[title=Example: ATPM competition]
+Two organisms with $a = (0.5, 0.5)$ each turn 1 A into 1 biomass. Organism 1 has a maintenance floor, so $m_{1,A} = 7$. Organism 2 has $m_{2,A} = 0.01$.
+\begin{itemize}
+\item $f_A = 10$: both want 20 per gram. Water-filling gives $X_A = 10 \ge 7$, so nobody is dropped. Growth per gram is $(10, 10)$.
+\item $f_A = 5$: both want 10 per gram. Water-filling gives $X = 5 < 7$, so organism 1 is dropped. Water-filling over organism 2 alone gives $X_A = 10$, and organism 1 is barred. Growth per gram is $(0, 10)$ and all of A is used.
+\end{itemize}
+Without the bar, organism 1 would see the cap of 10, which is above its floor, and over-consume A again. Without the viability check, a cap of 5 would zero organism 1 and the loop would cycle. The walkthrough gives the full trace.
+\end{exbox}
+
+\end{document}

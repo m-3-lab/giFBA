@@ -44,7 +44,7 @@ def test_check_rel_abund_returns_column_vector_of_floats():
     """Shape (n, 1) and float dtype are part of the contract.
 
     Callers index this directly -- _sim_fba multiplies fluxes by
-    rel_abund[model_idx] and _optim_method_x calls .flatten() on it -- so the
+    rel_abund[model_idx] and _newton_method_x calls .flatten() on it -- so the
     shape is load-bearing, not incidental.
     """
     result = utils.check_rel_abund([0.2, 0.8], 2)
@@ -125,26 +125,6 @@ def test_check_method(method, expected):
 def test_check_method_rejects(method, message):
     with pytest.raises(ValueError, match=message):
         utils.check_method(method)
-
-
-@pytest.mark.parametrize("oc_method", ["optim", "newton"])
-def test_check_oc_method(oc_method):
-    assert utils.check_oc_method(oc_method) == oc_method
-
-
-@pytest.mark.parametrize("oc_method", ["Newton", "secant", "", None, 1])
-def test_check_oc_method_rejects(oc_method):
-    with pytest.raises(ValueError, match="oc_method must be 'optim' or 'newton'"):
-        utils.check_oc_method(oc_method)
-
-
-def test_unknown_oc_method_is_rejected_by_the_constructor():
-    """A typo in oc_method raises instead of silently running optim."""
-    from gifba import gifbaObject
-
-    model = cb.Model("m")
-    with pytest.raises(ValueError, match="oc_method"):
-        gifbaObject([model], {}, oc_method="newtn")
 
 
 # --------------------------------------------------------------------------

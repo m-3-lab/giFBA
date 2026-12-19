@@ -6,103 +6,14 @@ import cobra as cb
 import numpy as np
 import pandas as pd
 from cobra.util.solver import linear_reaction_coefficients
-from scipy.optimize import root_scalar
 from typing import Callable, Literal
 from . import utils
 from .config import GROWTH_MIN_OBJ, ROUND
 from .summary import CommunitySummary
 
 
-def _shared_cap(demand_per_gram: np.ndarray,
-                rel_abund: np.ndarray,
-                supply: float,
-                min_uptake: np.ndarray,
-                tol: float = 10.0 ** -ROUND
-                ) -> tuple[float, set[int]]:
-    """
-    Find the shared per-gram cap on one metabolite, excluding organisms that cannot grow on it.
 
-    An organism with a maintenance requirement has a step response to the cap: no uptake below
-    its minimum viable uptake m_i, and min(X, u_i) above it. Plain water-filling assumes a
-    continuous response and can set X below some m_i, which leaves that organism infeasible.
-    This function removes such organisms, largest m_i first, and water-fills the supply over
-    the rest.
-
-    [Flow / Hierarchy]
-    Include every organism with positive demand.
-    Loop: call `_waterfill_cap()` over the included organisms. If every included organism has
-        m_i <= X + tol, stop. Otherwise exclude the one with the largest m_i, together with any
-        tied with it (within tol), and repeat. Ties go together so the result does not depend
-        on model order.
-    If nobody is left, the cap is 0 and everyone who wanted the metabolite is excluded.
-    Excluded organisms are never re-admitted, even if X later rises above their m_i.
-
-    Args:
-        demand_per_gram (np.ndarray): Per-gram uptake demand u_i of each organism, shape
-            `(n_models,)`. Uptake is positive; negative entries count as zero demand.
-            Units in ( mmol/(gi * hr) ).
-        rel_abund (np.ndarray): Relative abundance a_i of each organism, shape `(n_models,)`.
-        supply (float): Amount of the metabolite available in the environment, positive.
-            Units in ( mmol/(gT * hr) ).
-        min_uptake (np.ndarray): Minimum viable uptake m_i of each organism, shape
-            `(n_models,)`. `np.inf` marks an organism that cannot grow at any uptake.
-            Units in ( mmol/(gi * hr) ).
-        tol (float, optional): Slack allowed when comparing m_i with X. Defaults to
-            `10**-config.ROUND`.
-
-    Returns:
-        tuple[float, set[int]]: A tuple containing:
-            - float: The cap X. Units in ( mmol/(gi * hr) ).
-            - set[int]: Model indices of the organisms with demand that were excluded.
-    """
-    demand = np.maximum(0.0, np.asarray(demand_per_gram, dtype=float).flatten())
-    abund = np.asarray(rel_abund, dtype=float).flatten()
-    min_up = np.asarray(min_uptake, dtype=float).flatten()
-
-    # start from every organism that wants the metabolite
-    wanting = [i for i in range(demand.size) if demand[i] > 0]
-    included = list(wanting)
-
-    # drop the least viable organism until the cap covers every remaining minimum
-    while included:
-        cap = _waterfill_cap(demand[included], abund[included], supply)
-        too_low = [i for i in included if min_up[i] > cap + tol] # if cap is below min_uptake, organism cannot grow
-        if not too_low:
-            return cap, set(wanting) - set(included) # cap works for all included organisms, return it and the excluded orgs that want j but cant eat j
-        worst = max(min_up[i] for i in too_low) # exclude the worst organism(s) and repeat
-        included = [i for i in included if min_up[i] < worst - tol] 
-
-    # nobody can live on this supply - when divided among organisms. They can use it, but no way to split it without leaving some below their minimum viable uptake.
-    return 0.0, set(wanting)
-
-def _waterfill_cap(demand_per_gram: np.ndarray, rel_abund: np.ndarray, supply: float) -> float:
-    """Find the shared per-gram cap that splits a metabolite's supply across organisms.
-
-    Solves `sum_i a_i * min(X, u_i) = supply` for X, so organisms that want less than X
-    keep their demand and the rest share what is left equally per gram.
-
-    Args:
-        demand_per_gram (np.ndarray): Per-gram uptake demand u_i of each organism, shape
-            `(n_models,)`. Uptake is positive; negative entries (secretion) count as zero
-            demand.
-        rel_abund (np.ndarray): Relative abundance a_i of each organism, shape `(n_models,)`.
-        supply (float): Amount of the metabolite available in the environment
-            (mmol/(gT * hr)), positive.
-
-    Returns:
-        float: The cap X. Equals `max(u)` when the supply covers the whole demand.
-    """
-    demand = np.maximum(0.0, np.asarray(demand_per_gram, dtype=float).flatten()) # secretion = zero demand
-    abund = np.asarray(rel_abund, dtype=float).flatten()
-    max_demand = float(demand.max()) # max(u_i) = max(X) when supply covers all demand
-    if supply >= float(np.sum(abund * demand)):
-        return max_demand
-
-    def residual(cap: float) -> float:
-        return float(np.sum(abund * np.minimum(cap, demand))) - supply # residual = 0 when uptake=supply
-
-    # residual(0) = -supply < 0 and residual(max u) > 0, so [0, max u] always brackets the root.
-    return float(root_scalar(residual, bracket=[0.0, max_demand], method="brentq").root)
+# do we need to push cap up for met j before moving to next j overconsumed
 
 def _newton_shared_cap(demand_per_gram: np.ndarray,
                        rel_abund: np.ndarray,
@@ -111,12 +22,18 @@ def _newton_shared_cap(demand_per_gram: np.ndarray,
                        tol: float = 10.0 ** -ROUND
                        ) -> tuple[float, set[int]]:
     """
-    Find the shared per-gram cap on one metabolite, solving minimum-uptake LPs only when needed.
+    Find the shared per-gram cap on one metabolite, excluding organisms that cannot grow on it.
 
-    Same contract and result as `_shared_cap()`, with `_newton_waterfill_cap()` for the cap and
-    the minimum viable uptakes m_i fetched lazily from `min_uptake_fn`. An organism that wants the
-    metabolite grew at its uptake u_i under the current bounds, so m_i <= u_i. If u_i <= X + tol it
-    can never be too far below the cap, and its LP is skipped.
+    An organism with a maintenance requirement has a step response to the cap: no uptake below
+    its minimum viable uptake m_i, and min(X, u_i) above it. Plain water-filling assumes a
+    continuous response and can set X below some m_i, which leaves that organism infeasible.
+    This function removes such organisms, largest m_i first, and water-fills the supply over
+    the rest with `_newton_waterfill_cap()`.
+
+    The m_i are fetched lazily from `min_uptake_fn`. An organism that wants the metabolite grew at
+    its uptake u_i under the current bounds, so m_i <= u_i. If u_i <= X + tol it can never be too
+    far below the cap, and its LP is skipped. Excluded organisms are never re-admitted, even if X
+    later rises above their m_i.
 
     [Flow / Hierarchy]
     Include every organism with positive demand.
@@ -189,10 +106,12 @@ def _newton_waterfill_cap(demand_per_gram: np.ndarray, rel_abund: np.ndarray, su
     """
     Find the shared per-gram cap with a first-order Newton root finder on the water-fill residual.
 
-    Same contract as `_waterfill_cap()`. The residual `g(X) = sum_i a_i * min(X, u_i) - supply` is
-    increasing, concave and piecewise linear, so each Newton step is exact on its linear piece.
-    Starting from `X = max u`, the first step can land left of the root; from there the iterates
-    climb monotonically, at most about one step per distinct demand.
+    Solves `sum_i a_i * min(X, u_i) = supply` for X, so organisms that want less than X keep
+    their demand and the rest share what is left equally per gram. The residual
+    `g(X) = sum_i a_i * min(X, u_i) - supply` is increasing, concave and piecewise linear, so each
+    Newton step is exact on its linear piece. Starting from `X = max u`, the first step can land
+    left of the root; from there the iterates climb monotonically, at most about one step per
+    distinct demand.
 
     Args:
         demand_per_gram (np.ndarray): Per-gram uptake demand u_i of each organism, shape
@@ -269,12 +188,9 @@ class gifbaObject:
         threshold (float): Convergence tolerance. Defaults to 1e-12.
         oc_rounding (int): Decimal places used when checking overconsumption. Defaults
             to `config.ROUND` (6).
-        oc_method (str): Solver for the shared cap X in the overconsumption correction.
-            `"optim"` water-fills the supply with brentq after solving a minimum-viable-uptake LP
-            for every demanding organism. `"newton"` uses a first-order Newton root finder on the
-            water-fill equation: same result as optim, but it skips minimum-uptake LPs for
-            organisms the cap cannot make non-viable. Defaults to `"optim"`. Any other value
-            raises `ValueError`.
+        oc_method (str): Deprecated and ignored; passing it emits a `DeprecationWarning`. The
+            shared cap X always comes from the Newton water-fill with lazy minimum-viable-uptake
+            LPs (`_newton_shared_cap`).
         oc_max_reruns (int): Overconsumption corrections allowed per metabolite per iteration.
             A metabolite that reaches the limit triggers a `UserWarning`, keeps its current cap
             for the rest of the iteration and is recorded in `oc_unresolved`. Defaults to 50.
@@ -339,8 +255,14 @@ class gifbaObject:
         # simulation parameters with defaults
         self.threshold = kwargs.get("threshold", 1e-12)
         self.oc_rounding = kwargs.get("oc_rounding", ROUND)
-        self.oc_method = utils.check_oc_method(kwargs.get("oc_method", "optim"))
         self.oc_max_reruns: int = kwargs.get("oc_max_reruns", 50)
+        if "oc_method" in kwargs:
+            warnings.warn(
+                "oc_method no longer has an effect: the shared cap always uses the Newton "
+                "water-fill with lazy minimum-viable-uptake LPs.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         if "oc_allow_under" in kwargs:
             warnings.warn(
                 "oc_allow_under no longer has an effect: every metabolite capped in an iteration "
@@ -893,9 +815,9 @@ class gifbaObject:
     
             [Flow / Hierarchy]
             Call `_consumption_state()` for the consumption ratio of every exchange.
-            1. Over: if some ratio is above 1, pick the largest. Call `_optim_method_x()` or
-                `_newton_method_x()` for the cap X and the organisms too far below their minimum
-                viable uptake to keep, and return a "cap" action.
+            1. Over: if some ratio is above 1, pick the largest. Call `_newton_method_x()` for the
+                cap X and the organisms too far below their minimum viable uptake to keep, and
+                return a "cap" action.
             2. Stale: otherwise, among exchanges capped earlier in this iteration, find those with a
                 ratio below 1 while at least one organism not barred from the exchange has a per-gram
                 uptake still at the cap (within `10**-oc_rounding`). Return a "push_up" action for
@@ -907,7 +829,6 @@ class gifbaObject:
                 iteration (int): The current iteration number for the simulation.
     
             State Inputs (Attributes Used):
-                self.oc_method (str): "optim" or "newton", the solver for the cap X in step 1.
                 self.oc_rounding (int): Decimal places used to compare ratios with 1.
                 self.oc_max_reruns (int): Corrections allowed per metabolite per iteration.
                 self._oc_caps (dict[str, float]): Per-gram cap X of each exchange capped this iteration.
@@ -927,7 +848,6 @@ class gifbaObject:
     
             Calls:
                 - `self._consumption_state(iteration)`
-                - `self._optim_method_x(iteration, overconsumption_ratio, org_exchange_fluxes, env_current)`
                 - `self._newton_method_x(iteration, overconsumption_ratio, org_exchange_fluxes, env_current)`
                 - `self._freeze(iteration, ex_id, ratio)`
             """
@@ -963,8 +883,7 @@ class gifbaObject:
                         self._freeze(iteration, ex_id, float(overconsumption_ratio[ex_idx, 0]))
                         continue
     
-                    solver = self._newton_method_x if self.oc_method == "newton" else self._optim_method_x
-                    ex_idx, cap, excluded = solver(iteration, masked_ratio, org_exchange_fluxes, env_current)
+                    ex_idx, cap, excluded = self._newton_method_x(iteration, masked_ratio, org_exchange_fluxes, env_current)
                     return {
                         "exchange_idx": ex_idx,
                         "action": "cap",
@@ -1048,59 +967,6 @@ class gifbaObject:
             self.oc_unresolved.append({"iteration": iteration, "exchange": ex_id, "ratio": ratio})
             return
 
-    def _optim_method_x(self,
-                        iteration: int,
-                        overconsumption_ratio: np.ndarray,
-                        org_exchange_fluxes: np.ndarray,
-                        env_current: np.ndarray
-                        ) -> tuple[int, float, set[int]]:
-        """
-        Find the shared per-gram cap X on the most overconsumed metabolite, excluding organisms
-        that cannot grow at it.
-
-        [Flow / Hierarchy]
-        Pick the exchange with the largest ratio and read each organism's per-gram demand.
-        Call `_min_viable_uptakes()` for each demanding organism's minimum viable uptake, under
-            the bounds of the last `_solve_models()`.
-        Call `_shared_cap()` to water-fill the supply over the organisms that stay viable.
-
-        Args:
-            iteration (int): The current iteration number for the simulation.
-            overconsumption_ratio (np.ndarray): Consumption ratio per exchange, frozen exchanges
-                masked to 0. The largest entry is the one capped. Size=(n_exchanges, 1).
-            org_exchange_fluxes (np.ndarray): Abundance-weighted exchange fluxes V_ij, uptake
-                negative. Size=(n_exchanges, n_models). Units in ( mmol/(gT * hr) ).
-            env_current (np.ndarray): Available media f_j. Size=(n_exchanges, 1).
-                Units in ( mmol/(gT * hr) ).
-
-        State Inputs (Attributes Used):
-            self.rel_abund (np.ndarray): Relative abundance of each organism. Size=(n_models, 1).
-            self.oc_rounding (int): Sets the tolerance `10**-oc_rounding` for comparing m_ij with X.
-
-        Returns:
-            tuple[int, float, set[int]]: A tuple containing:
-                - int: Column index of the capped exchange.
-                - float: The cap X. Units in ( mmol/(gi * hr) ).
-                - set[int]: Model indices to bar from the exchange.
-
-        Calls:
-            - `self._min_viable_uptakes(ex_idx, demand_per_gram)`
-            - `_shared_cap(demand_per_gram, rel_abund, supply, min_uptake, tol)`
-        """
-        ex_over = int(np.argmax(overconsumption_ratio))
-        oc_factor = overconsumption_ratio[ex_over, 0]
-        if self.verbose: print(self.env_fluxes.columns[ex_over], f"over-consumed by factor of {oc_factor:.12f} (rerun count: {self._rerun_count})")
-
-        # per-gram demand v_ij = -V_ij / a_i  # uptake = positive, secretion = 0
-        rel_abund = self.rel_abund.flatten()
-        v_ij_magnitudes = np.maximum(0.0, -1 * org_exchange_fluxes[ex_over, :] / rel_abund)  # (n_org,)
-
-        # shared cap over the organisms that can still grow at it
-        min_uptake = self._min_viable_uptakes(ex_over, v_ij_magnitudes)
-        X_opt, excluded = _shared_cap(v_ij_magnitudes, rel_abund, env_current[ex_over, 0], min_uptake,
-                                      tol=10.0 ** -self.oc_rounding)
-        return ex_over, X_opt, excluded
-
     def _newton_method_x(self,
                          iteration: int,
                          overconsumption_ratio: np.ndarray,
@@ -1111,9 +977,8 @@ class gifbaObject:
         Find the shared per-gram cap X on the most overconsumed metabolite with a Newton root finder,
         excluding organisms that cannot grow at it.
 
-        Gives the same cap and exclusions as `_optim_method_x()`. The cap comes from a first-order
-        Newton iteration on the water-fill equation instead of brentq, and minimum-viable-uptake LPs
-        run only for organisms the cap could leave below their minimum, so it never solves more LPs.
+        The cap comes from a first-order Newton iteration on the water-fill equation, and
+        minimum-viable-uptake LPs run only for organisms the cap could leave below their minimum.
 
         [Flow / Hierarchy]
         Pick the exchange with the largest ratio and read each organism's per-gram demand.
@@ -1295,12 +1160,10 @@ class gifbaObject:
                         supply: float
                         ) -> tuple[float, set[int]]:
         """
-        Find the viability-aware shared cap on one exchange with the solver `self.oc_method` picks.
+        Find the viability-aware shared cap on one exchange.
 
-        [Flow / Hierarchy]
-        For "newton", call `_newton_shared_cap()`, which solves `_min_viable_uptake()` only for
-            organisms the cap could leave below their minimum.
-        For "optim", call `_min_viable_uptakes()` for every demanding organism, then `_shared_cap()`.
+        Calls `_newton_shared_cap()`, which solves `_min_viable_uptake()` only for organisms the cap
+        could leave below their minimum.
 
         Args:
             ex_idx (int): Column index of the exchange in `self.env_fluxes`.
@@ -1309,7 +1172,6 @@ class gifbaObject:
             supply (float): Current media flux f_j of the exchange. Units in ( mmol/(gT * hr) ).
 
         State Inputs (Attributes Used):
-            self.oc_method (str): "optim" or "newton".
             self.rel_abund (np.ndarray): Relative abundance of each organism. Size=(n_models, 1).
             self.oc_rounding (int): Sets the tolerance `10**-oc_rounding` for comparing m_ij with X.
 
@@ -1321,50 +1183,23 @@ class gifbaObject:
         Calls:
             - `_newton_shared_cap(demand_per_gram, rel_abund, supply, min_uptake_fn, tol)`
             - `self._min_viable_uptake(model_idx, ex_id)`
-            - `self._min_viable_uptakes(ex_idx, demand_per_gram)`
-            - `_shared_cap(demand_per_gram, rel_abund, supply, min_uptake, tol)`
         """
         ex_id = self.env_fluxes.columns[ex_idx]
         rel_abund = self.rel_abund.flatten()
         tol = 10.0 ** -self.oc_rounding
 
-        if self.oc_method == "newton":
-            return _newton_shared_cap(demand_per_gram, rel_abund, supply,
-                                      lambda model_idx: self._min_viable_uptake(model_idx, ex_id),
-                                      tol=tol)
-
-        min_uptake = self._min_viable_uptakes(ex_idx, demand_per_gram)
-        return _shared_cap(demand_per_gram, rel_abund, supply, min_uptake, tol=tol)
-
-    def _min_viable_uptakes(self, ex_idx: int, demand_per_gram: np.ndarray) -> np.ndarray:
-        """
-        Collect the minimum viable uptake of one exchange for every organism that demands it.
-
-        Args:
-            ex_idx (int): Column index of the exchange in `self.env_fluxes`.
-            demand_per_gram (np.ndarray): Per-gram uptake demand u_ij, uptake positive.
-                Size=(n_models,). Units in ( mmol/(gi * hr) ).
-
-        Returns:
-            np.ndarray: m_ij per organism, 0 for organisms without demand. Size=(n_models,).
-                Units in ( mmol/(gi * hr) ).
-
-        Calls:
-            - `self._min_viable_uptake(model_idx, ex_id)`
-        """
-        ex_id = self.env_fluxes.columns[ex_idx]
-        min_uptake = np.zeros(self.num_models)
-        for model_idx in range(self.num_models):
-            if demand_per_gram[model_idx] > 0: # only check when demand exists; otherwise m_ij = 0
-                min_uptake[model_idx] = self._min_viable_uptake(model_idx, ex_id)
-        return min_uptake
+        return _newton_shared_cap(demand_per_gram, rel_abund, supply,
+                                  lambda model_idx: self._min_viable_uptake(model_idx, ex_id),
+                                  tol=tol)
 
     def _min_viable_uptake(self, model_idx: int, ex_id: str) -> float:
         """
         Solve for the smallest per-gram uptake of the given exchange that lets an organism grow.
 
         Every bound except the one on `ex_id` stays as `_set_env()` last set it, including caps on
-        other metabolites. The model is restored on return.
+        other metabolites. The objective's lower bound becomes the larger of its own value and
+        `GROWTH_MIN_OBJ`, so a floor placed on the objective reaction itself is kept. The model is
+        restored on return.
 
         Args:
             model_idx (int): Index of the organism.
@@ -1386,10 +1221,12 @@ class gifbaObject:
         self.simulation_count += 1
 
         with model:
-            # open the exchange and require minimum growth
+            # open the exchange and require minimum growth, keeping any larger floor the model
+            # already puts on its objective reaction
             exchange = model.reactions.get_by_id(ex_id)
-            exchange.lower_bound = -1000.0 
-            model.reactions.get_by_id(self.objective_rxns[model_idx]).lower_bound = GROWTH_MIN_OBJ
+            exchange.lower_bound = -1000.0
+            objective = model.reactions.get_by_id(self.objective_rxns[model_idx])
+            objective.lower_bound = max(objective.lower_bound, GROWTH_MIN_OBJ)
 
             # maximize the exchange flux; uptake is negative, so this minimizes uptake
             model.objective = exchange

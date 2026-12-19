@@ -98,6 +98,8 @@ def init_logs():
         "gifba_oc_refills": None,
         "gifba_oc_unresolved": None,
         "gifba_oc_max_reruns": None,
+        "gifba_oc_rounding": None,
+        "gifba_growth_min_obj": None,
         "gifba_oc_log": None,
         "stage_history": [],
     }
@@ -248,6 +250,11 @@ def transform_y0(m_vals, Y0_FACTOR, Y0_OFFSET):
     y0[~is_present_mask] = 0.0  # safety check
     return y0
 
+def model_objective_id(model: cb.Model) -> str:
+    """Return the ID of the model's (single) objective reaction."""
+    return next(iter(cb.util.solver.linear_reaction_coefficients(model))).id
+
+
 # clamped dFBA
 def dsdt(t, S, models, vmax, km, media_keys, base_env, rel_abund, pbar=None):
     global n_dfba_pfba_calls
@@ -271,12 +278,14 @@ def dsdt(t, S, models, vmax, km, media_keys, base_env, rel_abund, pbar=None):
                 uptake_limit = (v_max * c) / (k_m + c)  # (mmol/(gi*hr))
                 model.reactions.get_by_id(ex_id).lower_bound = -uptake_limit
 
-        # Run pFBA
+        # Run pFBA. The progress bar shows the pFBA objective rather than a separate
+        # slim_optimize, which would add an uncounted LP per organism to every ODE evaluation
+        # and inflate dfba_solve_time.
         try:
-            if pbar is not None:
-                pbar.set_postfix_str(f"growth = {model.slim_optimize():.6f}")
             solution = cb.flux_analysis.parsimonious.pfba(model)
             n_dfba_pfba_calls += 1
+            if pbar is not None:
+                pbar.set_postfix_str(f"growth = {solution.fluxes[model_objective_id(model)]:.6f}")
 
             # Add fluxes to the net rate of change (weighted by clamped relative abundance)
             if solution.status == "optimal":
@@ -459,7 +468,12 @@ def run_dfba_stage(renamed_models: list[cb.Model], base_env: dict[str, float]) -
                 uptake_limit = (v_max * c) / (k_m + c)  # (mmol/(gi*hr))
                 model.reactions.get_by_id(ex_id).lower_bound = -uptake_limit
 
-        solution = cb.flux_analysis.parsimonious.pfba(model)
+        # an organism that cannot grow at the final concentrations keeps zero flux, as in dsdt()
+        try:
+            solution = cb.flux_analysis.parsimonious.pfba(model)
+        except cb.exceptions.Infeasible:
+            print(f"Model {mdl_idx} is infeasible at the final concentrations; fluxes left at 0.")
+            continue
 
         # Add fluxes to the net rate of change (weighted by clamped relative abundance)
         if solution.status == "optimal":

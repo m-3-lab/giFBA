@@ -68,4 +68,8 @@ than taken on faith from generated output.
 
 ## TODO
 
-- [ ] 
+- [ ] Make default `oc_rounding` value as 12 (not 6). Default minimum growth to 0.001. Ensure documentation is consistent across repo. 
+- [x] Remove `optim_method_x`, the new version will use newton method only to find oc/uc. 
+- [ ] Ensure freezing of metabolite X_j adjustment only occurs in under consumption case. Never freeze a metabolite that is actively overconsumed. 
+- [ ] Update version to gifba version 0.4.0 - since UC is now significantly different. 
+- [ ] Add later, not any time soon: Create an agent SKILL.md that outlines the entire giFBA algorithm/package so researchers can now easily implement without needing to fully query the package/api and instead able to use the skill. 

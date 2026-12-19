@@ -38,3 +38,5 @@ Examples/3_experimental/data
 Examples/3_experimental/results/*/
 Examples/3_experimental/work/
 Examples/3_experimental/vacc_scripts/logs/
+
+.vscode/

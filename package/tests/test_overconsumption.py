@@ -20,21 +20,19 @@ import warnings
 import cobra as cb
 import numpy as np
 import pytest
+from scipy.optimize import root_scalar
 
-from gifba.config import GROWTH_MIN_OBJ
+from gifba.config import GROWTH_MIN_OBJ, ROUND
 from gifba.gifba_object import (
     _newton_shared_cap,
     _newton_waterfill_cap,
-    _shared_cap,
     _uptake_ratio,
-    _waterfill_cap,
     gifbaObject,
 )
 
 SOLVER = "glpk"
 N_ITERATIONS = 10
 TOL = 1e-6
-OC_METHODS = ("optim", "newton")
 
 
 def _make_model(model_id: str, nutrients: list[str]) -> cb.Model:
@@ -111,19 +109,13 @@ ALL_CASES = {
     **STALE_CASES,
     "no_stale": ((10, 16), [1 / 3, 1 / 3, 1 / 3], [15.0, 15.0, 33.0]),
 }
-ATPM_CASES = {
-    "atpm_excluded": (7.0, None),
-    "atpm_kept": (4.0, None),
-    "atpm_nobody": (7.0, 7.0),
-}
 
 
-@pytest.mark.parametrize("oc_method", OC_METHODS)
 @pytest.mark.parametrize("case", list(ALL_CASES))
-def test_three_org_growth(case: str, oc_method: str) -> None:
+def test_three_org_growth(case: str) -> None:
     """Each organism grows at the exact shared-cap equilibrium."""
     (media_a, media_b), rel_abund, expected = ALL_CASES[case]
-    community = _three_org_community(media_a, media_b, rel_abund, oc_method=oc_method)
+    community = _three_org_community(media_a, media_b, rel_abund)
     _, org_final = community.run_gifba(n_iterations=N_ITERATIONS, method="pfba")
 
     assert _per_gram_growth(community, org_final) == pytest.approx(expected, abs=TOL)
@@ -193,6 +185,13 @@ def test_oc_allow_under_is_deprecated() -> None:
     assert not hasattr(community, "oc_allow_under")
 
 
+def test_oc_method_is_deprecated() -> None:
+    """Passing the removed solver choice warns and has no effect."""
+    with pytest.warns(DeprecationWarning, match="oc_method"):
+        community = _three_org_community(5, 6, [0.25, 0.25, 0.5], oc_method="optim")
+    assert not hasattr(community, "oc_method")
+
+
 WATERFILL_CASES = [
     ((20.0, 20.0), (0.5, 0.5), 10.0, 10.0),
     ((4.0, 20.0), (0.5, 0.5), 10.0, 16.0),
@@ -202,25 +201,13 @@ WATERFILL_CASES = [
 
 
 @pytest.mark.parametrize(("demand", "rel_abund", "supply", "expected"), WATERFILL_CASES)
-def test_waterfill_cap(
-    demand: tuple[float, ...],
-    rel_abund: tuple[float, ...],
-    supply: float,
-    expected: float,
-) -> None:
-    """The cap X solves sum_i a_i * min(X, u_i) = supply."""
-    cap = _waterfill_cap(np.array(demand), np.array(rel_abund), supply)
-    assert cap == pytest.approx(expected, abs=1e-9)
-
-
-@pytest.mark.parametrize(("demand", "rel_abund", "supply", "expected"), WATERFILL_CASES)
 def test_newton_waterfill_cap(
     demand: tuple[float, ...],
     rel_abund: tuple[float, ...],
     supply: float,
     expected: float,
 ) -> None:
-    """The Newton root finder solves the same water-fill equation as brentq."""
+    """The cap X solves sum_i a_i * min(X, u_i) = supply."""
     cap = _newton_waterfill_cap(np.array(demand), np.array(rel_abund), supply)
     assert cap == pytest.approx(expected, abs=1e-9)
 
@@ -281,15 +268,6 @@ def _atpm_community(atpm_lbs: tuple[float | None, float | None], **kwargs: objec
     return gifbaObject(models, {"EX_A_e": -6.0}, rel_abund=[0.5, 0.5], **kwargs)
 
 
-def build_oc_community(case: str, **kwargs: object) -> gifbaObject:
-    """Build the unrun three-organism or maintenance community named by an `ALL_CASES` or
-    `ATPM_CASES` key."""
-    if case in ATPM_CASES:
-        return _atpm_community(ATPM_CASES[case], **kwargs)
-    (media_a, media_b), rel_abund, _ = ALL_CASES[case]
-    return _three_org_community(media_a, media_b, rel_abund, **kwargs)
-
-
 def _run_without_user_warning(community: gifbaObject):
     """Run the community, failing on any UserWarning (e.g. the re-run limit)."""
     with warnings.catch_warnings():
@@ -297,10 +275,9 @@ def _run_without_user_warning(community: gifbaObject):
         return community.run_gifba(n_iterations=N_ITERATIONS, method="pfba")
 
 
-@pytest.mark.parametrize("oc_method", OC_METHODS)
-def test_infeasible_at_fair_share_is_excluded(oc_method: str) -> None:
+def test_infeasible_at_fair_share_is_excluded() -> None:
     """o1 needs 7 of A but its fair share is 6: it is excluded and o2 takes the whole supply."""
-    community = _atpm_community((7.0, None), oc_method=oc_method)
+    community = _atpm_community((7.0, None))
     _, org_final = _run_without_user_warning(community)
 
     assert _per_gram_growth(community, org_final) == pytest.approx([0.0, 12.0], abs=TOL)
@@ -310,20 +287,18 @@ def test_infeasible_at_fair_share_is_excluded(oc_method: str) -> None:
     assert not community.oc_unresolved
 
 
-@pytest.mark.parametrize("oc_method", OC_METHODS)
-def test_feasible_at_fair_share_is_kept(oc_method: str) -> None:
+def test_feasible_at_fair_share_is_kept() -> None:
     """o1 needs 4 of A and its fair share is 6: both keep the equal per-gram cap."""
-    community = _atpm_community((4.0, None), oc_method=oc_method)
+    community = _atpm_community((4.0, None))
     _, org_final = _run_without_user_warning(community)
 
     assert _per_gram_growth(community, org_final) == pytest.approx([2.0, 6.0], abs=TOL)
     assert all(not entry["excluded"] for entry in community.oc_log)
 
 
-@pytest.mark.parametrize("oc_method", OC_METHODS)
-def test_nobody_viable(oc_method: str) -> None:
+def test_nobody_viable() -> None:
     """Both need 7 of A on a fair share of 6: both are excluded without hitting the re-run limit."""
-    community = _atpm_community((7.0, 7.0), oc_method=oc_method)
+    community = _atpm_community((7.0, 7.0))
     _, org_final = _run_without_user_warning(community)
 
     assert _per_gram_growth(community, org_final) == pytest.approx([0.0, 0.0], abs=TOL)
@@ -345,21 +320,6 @@ SHARED_CAP_ARGS = ("demand", "rel_abund", "supply", "min_uptake", "expected_cap"
 
 
 @pytest.mark.parametrize(SHARED_CAP_ARGS, SHARED_CAP_CASES)
-def test_shared_cap(
-    demand: tuple[float, ...],
-    rel_abund: tuple[float, ...],
-    supply: float,
-    min_uptake: tuple[float, ...],
-    expected_cap: float,
-    expected_excluded: set[int],
-) -> None:
-    """Organisms whose minimum viable uptake exceeds the cap are removed, largest first."""
-    cap, excluded = _shared_cap(np.array(demand), np.array(rel_abund), supply, np.array(min_uptake))
-    assert cap == pytest.approx(expected_cap, abs=1e-9)
-    assert excluded == expected_excluded
-
-
-@pytest.mark.parametrize(SHARED_CAP_ARGS, SHARED_CAP_CASES)
 def test_newton_shared_cap(
     demand: tuple[float, ...],
     rel_abund: tuple[float, ...],
@@ -368,7 +328,7 @@ def test_newton_shared_cap(
     expected_cap: float,
     expected_excluded: set[int],
 ) -> None:
-    """The lazy Newton shared cap gives the same cap and exclusions as `_shared_cap`."""
+    """Organisms whose minimum viable uptake exceeds the cap are removed, largest first."""
     cap, excluded = _newton_shared_cap(
         np.array(demand), np.array(rel_abund), supply, lambda i: min_uptake[i]
     )
@@ -404,8 +364,37 @@ def _random_sharing_problem(
     return demand, rel_abund, supply, min_uptake
 
 
+def _reference_waterfill_cap(demand: np.ndarray, rel_abund: np.ndarray, supply: float) -> float:
+    """Water-fill cap by brentq, as an independent check on the Newton root finder."""
+    demand = np.maximum(0.0, demand)
+    if supply >= float(np.sum(rel_abund * demand)):
+        return float(demand.max())
+
+    def residual(cap: float) -> float:
+        return float(np.sum(rel_abund * np.minimum(cap, demand))) - supply
+
+    return float(root_scalar(residual, bracket=[0.0, float(demand.max())], method="brentq").root)
+
+
+def _reference_shared_cap(
+    demand: np.ndarray, rel_abund: np.ndarray, supply: float, min_uptake: np.ndarray, tol: float
+) -> tuple[float, set[int]]:
+    """Viability-aware cap that knows every m_i up front, as the supplement states it."""
+    wanting = [i for i in range(demand.size) if demand[i] > 0]
+    included = list(wanting)
+    while included:
+        cap = _reference_waterfill_cap(demand[included], rel_abund[included], supply)
+        too_low = [i for i in included if min_uptake[i] > cap + tol]
+        if not too_low:
+            return cap, set(wanting) - set(included)
+        worst = max(min_uptake[i] for i in too_low)
+        included = [i for i in included if min_uptake[i] < worst - tol]
+    return 0.0, set(wanting)
+
+
 def test_newton_matches_brentq_on_random_problems() -> None:
-    """On 2,000 random problems the Newton helpers match brentq, with at most one LP per organism."""
+    """On 2,000 random problems the Newton helpers match brentq and the eager m_i rule, with at
+    most one LP per organism."""
     rng = np.random.default_rng(20261216)
     for _ in range(2000):
         demand, rel_abund, supply, min_uptake = _random_sharing_problem(rng)
@@ -413,7 +402,7 @@ def test_newton_matches_brentq_on_random_problems() -> None:
             continue
 
         # water-fill alone
-        expected = _waterfill_cap(demand, rel_abund, supply)
+        expected = _reference_waterfill_cap(demand, rel_abund, supply)
         assert _newton_waterfill_cap(demand, rel_abund, supply) == pytest.approx(expected, abs=1e-8)
 
         # viability-aware cap, counting LP calls
@@ -423,7 +412,9 @@ def test_newton_matches_brentq_on_random_problems() -> None:
             calls.append(model_idx)
             return float(min_uptake[model_idx])
 
-        expected_cap, expected_excluded = _shared_cap(demand, rel_abund, supply, min_uptake)
+        expected_cap, expected_excluded = _reference_shared_cap(
+            demand, rel_abund, supply, min_uptake, tol=10.0 ** -ROUND
+        )
         cap, excluded = _newton_shared_cap(demand, rel_abund, supply, min_uptake_fn)
         assert cap == pytest.approx(expected_cap, abs=1e-8)
         assert excluded == expected_excluded
@@ -443,3 +434,65 @@ def test_min_viable_uptake() -> None:
     model = community.models[0]
     assert str(model.objective.expression).startswith("1.0*BIO")
     assert model.reactions.BIO.lower_bound == 0.0
+
+
+def _make_floor_model(model_id: str, floor: float) -> cb.Model:
+    """Build ``EX_A_e``, an ``A_e -> bio_c`` objective with lower bound `floor`, and ``EX_bio_e``.
+
+    Biomass is a product here, so the objective is not a boundary reaction and `_set_env()`
+    leaves its floor alone.
+    """
+    model = cb.Model(model_id)
+    model.name = model_id
+    a_e = cb.Metabolite("A_e", compartment="e")
+    bio = cb.Metabolite("bio_c", compartment="c")
+    exchange = cb.Reaction("EX_A_e", lower_bound=-1000.0, upper_bound=1000.0)
+    exchange.add_metabolites({a_e: -1.0})
+    growth = cb.Reaction("GROWTH", lower_bound=floor, upper_bound=1000.0)
+    growth.add_metabolites({a_e: -1.0, bio: 1.0})
+    secretion = cb.Reaction("EX_bio_e", lower_bound=0.0, upper_bound=1000.0)
+    secretion.add_metabolites({bio: -1.0})
+    model.add_reactions([exchange, growth, secretion])
+    model.objective = "GROWTH"
+    model.solver = SOLVER
+    return model
+
+
+def _floor_on_objective_community(media_a: float) -> gifbaObject:
+    """Build the supplement's ATPM example: o1's ``A -> biomass`` objective has a floor of 7."""
+    models = [_make_floor_model("o1", 7.0), _make_floor_model("o2", 0.0)]
+    return gifbaObject(models, {"EX_A_e": -float(media_a)}, rel_abund=[0.5, 0.5])
+
+
+def _per_gram_objective(community: gifbaObject, org_final) -> list[float]:
+    """Objective flux per gram of each organism, ordered by model index."""
+    rel_abund = community.rel_abund.flatten()
+    return [
+        float(org_final.loc[idx, rxn]) / rel_abund[idx]
+        for idx, rxn in community.objective_rxns.items()
+    ]
+
+
+def test_min_viable_uptake_keeps_a_floor_on_the_objective() -> None:
+    """A floor above GROWTH_MIN_OBJ on the objective reaction sets m_i, and is restored afterwards."""
+    community = _floor_on_objective_community(5)
+
+    assert community._min_viable_uptake(0, "EX_A_e") == pytest.approx(7.0, abs=1e-6)
+    assert community._min_viable_uptake(1, "EX_A_e") == pytest.approx(GROWTH_MIN_OBJ, abs=1e-6)
+    assert community.models[0].reactions.GROWTH.lower_bound == 7.0
+
+
+@pytest.mark.parametrize(
+    ("media_a", "expected", "excluded"),
+    [(10, [10.0, 10.0], False), (5, [0.0, 10.0], True)],
+    ids=["supply_10", "supply_5"],
+)
+def test_supplement_atpm_example(media_a: float, expected: list[float], excluded: bool) -> None:
+    """With f_A = 5, o1 cannot reach its floor at the fair share of 5: it is barred and o2 takes
+    the whole supply, without cycling to the re-run limit."""
+    community = _floor_on_objective_community(media_a)
+    _, org_final = _run_without_user_warning(community)
+
+    assert _per_gram_objective(community, org_final) == pytest.approx(expected, abs=TOL)
+    assert any(0 in entry["excluded"] for entry in community.oc_log) == excluded
+    assert not community.oc_unresolved

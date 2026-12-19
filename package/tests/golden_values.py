@@ -46,8 +46,8 @@ GOLDEN_RUNS = {
     "2_5_costly_crossfeed":      (2, 1, 3, [10.0, 0.0]),
     "3_competition":             (2, 1, 18, [5.0, 5.0]),
     "4_1_crossfeed_competition": (3, 1, 24, [5.0, 10.0]),
-    "4_2_coupling":              (3, 1, 19, [5.0, 5.0]),
-    "4_4_dynamical":             (8, 4, 21, [8.75, 16.25]),
+    "4_2_coupling":              (3, 1, 17, [5.0, 5.0]),
+    "4_4_dynamical":             (8, 4, 20, [8.75, 16.25]),
 }
 
 # case -> fixed point of the environment, in mmol/(gT * hr).

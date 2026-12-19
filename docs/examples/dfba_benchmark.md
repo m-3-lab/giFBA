@@ -64,6 +64,7 @@ Runs from the checkpointing scripts (the `*_OCfix_12152026` reruns onward) also 
 - gifba_oc_caps, gifba_oc_lifts, gifba_oc_refills: how many overconsumption corrections of each kind giFBA made, over all iterations.
 - gifba_oc_unresolved: metabolites that hit `oc_max_reruns` in some iteration (giFBA warned and kept their cap).
 - gifba_oc_max_reruns, gifba_oc_log: the per-metabolite re-run limit and every correction (`gifbaObject.oc_log`). The log stays in the raw JSON only.
+- gifba_oc_rounding, gifba_growth_min_obj: the rounding places and minimum growth giFBA ran with (runs from 2026-12-19 onward), so results stay interpretable if those defaults change.
 - stage_history: one entry per job that worked on the run: stage, SLURM job ID, start and end time, final status, and the gifba version, install source and commit.
 
 ## Running on the VACC
@@ -103,10 +104,10 @@ ssh <netid>@<vacc-login-host>
 conda activate M3
 python3.10 -m pip uninstall -y gifba
 python3.10 -m pip install "git+https://github.com/m-3-lab/giFBA.git@main#subdirectory=package"
-python3.10 -c "import gifba; assert hasattr(gifba.gifbaObject, '_apply_oc_action'); print('gifba OK')"
+python3.10 -c "import gifba, benchmark_checkpoint as bc; bc.check_gifba_has_oc_fix(gifba.gifbaObject); print('gifba OK')"
 ```
 
-A GitHub install records its commit, which every run logs in `stage_history` (`gifba_commit`).
+Run that check from the folder holding `benchmark_checkpoint.py` (after step 3). It needs the OC fix, the removal of the optim cap method (every run uses the Newton cap with lazy minimum-viable-uptake LPs, so `gifba_pfba_calls` is comparable across runs) and the minimum-viable-uptake floor fix; the scripts run the same check and refuse to start without them. A GitHub install records its commit, which every run logs in `stage_history` (`gifba_commit`).
 
 **3. Copy the scripts (local machine).**
 
